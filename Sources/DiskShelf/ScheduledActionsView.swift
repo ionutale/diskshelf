@@ -1,8 +1,15 @@
 import SwiftUI
 import DiskShelfCore
 
+private struct ActionConfirmationRequest: Identifiable {
+    let id = UUID()
+    let action: ScheduledAction
+    let overrideConflict: Bool
+}
+
 struct ScheduledActionsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var confirmation: ActionConfirmationRequest?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,19 +42,69 @@ struct ScheduledActionsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
-                    ForEach(model.pendingScheduledActions) { action in
-                        ScheduledActionRow(action: action)
+                    Section("Pending") {
+                        ForEach(model.pendingScheduledActions) { action in
+                            ScheduledActionRow(
+                                action: action,
+                                onApprove: {
+                                    confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
+                                },
+                                onRunAnyway: {
+                                    confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
+                                }
+                            )
+                        }
                     }
                 }
                 .listStyle(.inset)
             }
         }
+        .alert(
+            confirmation.map { $0.overrideConflict ? "Run Anyway and Permanently Delete?" : "Permanently Delete?" } ?? "",
+            isPresented: Binding(
+                get: { confirmation != nil },
+                set: { if !$0 { confirmation = nil } }
+            ),
+            presenting: confirmation
+        ) { request in
+            Button("Cancel", role: .cancel) {
+                confirmation = nil
+            }
+            Button(request.overrideConflict ? "Run Anyway" : "Delete Permanently", role: .destructive) {
+                let action = request.action
+                let override = request.overrideConflict
+                confirmation = nil
+                Task { await model.approveScheduledAction(action, overrideConflict: override) }
+            }
+        } message: { request in
+            Text(confirmationMessage(for: request))
+        }
+    }
+
+    private func confirmationMessage(for request: ActionConfirmationRequest) -> String {
+        let action = request.action
+        let volumeName = model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
+        let displayPath = action.sourceRelativePath.isEmpty ? "/" : action.sourceRelativePath
+        let itemName = action.fingerprint.name.isEmpty
+            ? (action.sourceRelativePath as NSString).lastPathComponent
+            : action.fingerprint.name
+        if request.overrideConflict {
+            let reason = action.errorMessage ?? "Live metadata no longer matches the recorded Snapshot."
+            return "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will permanently delete “\(itemName)” as it exists now on \(volumeName) at /\(displayPath). There is no Trash and this cannot be undone."
+        }
+        var message = "This will permanently delete “\(itemName)” from \(volumeName) at /\(displayPath). There is no Trash and this cannot be undone."
+        if let notBefore = action.notBefore {
+            message += " Not-before: \(formatDate(notBefore))."
+        }
+        return message
     }
 }
 
 private struct ScheduledActionRow: View {
     @EnvironmentObject private var model: AppModel
     let action: ScheduledAction
+    let onApprove: () -> Void
+    let onRunAnyway: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -69,6 +126,14 @@ private struct ScheduledActionRow: View {
                             .foregroundStyle(.red)
                     }
                     StatusPill(status: action.status)
+                    if model.isScheduledActionSourceMissing(action) {
+                        Text("Source Missing")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.red)
+                    }
                 }
                 HStack(spacing: 5) {
                     Image(systemName: "externaldrive")
@@ -100,13 +165,50 @@ private struct ScheduledActionRow: View {
                 }
             }
             Spacer(minLength: 8)
-            Button("Cancel", role: .destructive) {
-                Task { await model.cancelScheduledAction(action) }
+            if model.isScheduledActionInFlight(action) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Running…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                rowActions
             }
-            .controlSize(.small)
-            .help("Cancel this scheduled action")
         }
         .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private var rowActions: some View {
+        HStack(spacing: 8) {
+            if action.status == .pending {
+                Button("Approve…") {
+                    onApprove()
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .controlSize(.small)
+                .disabled(model.isScheduledActionSourceMissing(action))
+                .help("Review and permanently delete this item")
+            } else if action.status == .conflict && !model.isScheduledActionSourceMissing(action) {
+                Button("Run Anyway…") {
+                    onRunAnyway()
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .controlSize(.small)
+                .help("Override the metadata mismatch after confirmation")
+            }
+            if action.status == .pending || action.status == .conflict {
+                Button("Cancel", role: .destructive) {
+                    Task { await model.cancelScheduledAction(action) }
+                }
+                .controlSize(.small)
+                .help("Cancel this scheduled action")
+            }
+        }
     }
 
     private var volumeName: String {

@@ -70,7 +70,10 @@ struct InspectorView: View {
                     BadgeLabel(text: volume.name, tint: .green)
                 }
             }
-            if let volume = model.volume(id: volumeID), volume.kind == .folder || volume.kind == .removable {
+            if let volume = model.volume(id: volumeID),
+               (volume.kind == .folder || volume.kind == .removable),
+               !entry.relativePath.isEmpty,
+               !entry.isTombstone {
                 Button(role: .destructive) {
                     model.presentScheduleDelete(entry: entry, volumeID: volumeID)
                 } label: {

@@ -138,6 +138,8 @@ final class AppModel: ObservableObject {
     @Published var sheet: AppSheet?
     @Published var scheduledActions: [ScheduledAction] = []
     @Published var showingScheduledActions: Bool = false
+    @Published var scheduledActionInFlightIDs: Set<Int64> = []
+    @Published var missingScheduledActionIDs: Set<Int64> = []
 
     private var scanQueue: [Volume] = []
     private var activeScanControl: ScanControl?
@@ -166,6 +168,7 @@ final class AppModel: ObservableObject {
     }
 
     func reloadLibrary(selecting snapshotID: Int64?) async {
+        let keepScheduledActions = showingScheduledActions
         do {
             let loadedVolumes = try await store.volumes()
             var loadedSnapshots: [Int64: [Snapshot]] = [:]
@@ -192,6 +195,9 @@ final class AppModel: ObservableObject {
                 selectedEntryTags = []
                 noteDraft = ""
                 searchResults = []
+            }
+            if keepScheduledActions {
+                showingScheduledActions = true
             }
         } catch {
             report(error)
@@ -898,8 +904,67 @@ final class AppModel: ObservableObject {
     func reloadScheduledActions() async {
         do {
             scheduledActions = try await store.scheduledActions()
+            await refreshScheduledActionChecks()
         } catch {
             report(error)
+        }
+    }
+
+    /// Re-checks pending/conflict actions against live local/removable sources.
+    /// Metadata mismatches become Conflict; if the live entry matches again the action returns to Pending.
+    func refreshScheduledActionChecks() async {
+        var missing: Set<Int64> = []
+        var changed: [ScheduledAction] = []
+        for action in scheduledActions where action.status == .pending || action.status == .conflict {
+            guard let volume = volume(id: action.sourceVolumeID),
+                  volume.kind == .folder || volume.kind == .removable else { continue }
+            guard let normalizedPath = try? ScheduledActionRules.validateRelativePath(action.sourceRelativePath) else {
+                missing.insert(action.id)
+                continue
+            }
+            let backend = MountedFileBackend(rootURL: URL(fileURLWithPath: volume.endpoint))
+            let metadata: BackendMetadata?
+            do {
+                metadata = try backend.metadata(at: normalizedPath)
+            } catch {
+                metadata = nil
+            }
+            let verification = ActionFingerprintVerifier.verify(
+                recorded: action.fingerprint,
+                live: metadata,
+                volumeKind: volume.kind
+            )
+            var revised = action
+            if verification.isMissing {
+                missing.insert(action.id)
+                revised.status = .conflict
+                revised.errorMessage = ScheduledActionRules.missingSourceMessage
+                revised.completedAt = nil
+            } else if !verification.isMatch {
+                revised.status = .conflict
+                revised.errorMessage = "Conflict: " + verification.reasons.joined(separator: "; ")
+                revised.completedAt = nil
+            } else {
+                revised.status = .pending
+                revised.errorMessage = nil
+                revised.completedAt = nil
+            }
+            if revised != action {
+                do {
+                    try await store.updateScheduledAction(revised)
+                    changed.append(revised)
+                } catch {
+                    report(error)
+                }
+            }
+        }
+        missingScheduledActionIDs = missing
+        if !changed.isEmpty {
+            do {
+                scheduledActions = try await store.scheduledActions()
+            } catch {
+                report(error)
+            }
         }
     }
 
@@ -915,11 +980,30 @@ final class AppModel: ObservableObject {
 
     func presentScheduleDelete(entry: Entry, volumeID: Int64) {
         guard let volume = volume(id: volumeID) else { return }
-        guard volume.kind == .folder || volume.kind == .removable else { return }
+        guard !entry.relativePath.isEmpty else {
+            alertMessage = "The Volume root cannot be scheduled for deletion."
+            return
+        }
+        guard !entry.isTombstone else {
+            alertMessage = "This entry was already deleted and cannot be scheduled again."
+            return
+        }
+        guard volume.kind == .folder || volume.kind == .removable else {
+            alertMessage = "Scheduled actions for \(volume.kind.displayName) Volumes are not available yet."
+            return
+        }
         sheet = .scheduleDelete(entry: entry, volumeID: volumeID)
     }
 
     func scheduleDelete(entry: Entry, volume: Volume) async -> Bool {
+        guard !entry.relativePath.isEmpty else {
+            alertMessage = "The Volume root cannot be scheduled for deletion."
+            return false
+        }
+        guard !entry.isTombstone else {
+            alertMessage = "This entry was already deleted and cannot be scheduled again."
+            return false
+        }
         guard volume.kind == .folder || volume.kind == .removable else {
             alertMessage = "Scheduled actions for this Volume kind are not available yet."
             return false
@@ -952,6 +1036,44 @@ final class AppModel: ObservableObject {
         } catch {
             report(error)
         }
+    }
+
+    func approveScheduledAction(_ action: ScheduledAction, overrideConflict: Bool = false) async {
+        guard !scheduledActionInFlightIDs.contains(action.id) else { return }
+        scheduledActionInFlightIDs.insert(action.id)
+        defer { scheduledActionInFlightIDs.remove(action.id) }
+        let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
+        do {
+            let result = try await ScheduledActionExecutor.execute(
+                actionID: action.id,
+                overrideConflict: overrideConflict,
+                store: store
+            ) { volume in
+                try factory.makeBackend(for: volume)
+            }
+            await reloadScheduledActions()
+            if result.action.status == .failed {
+                alertMessage = "Action failed: \(result.action.errorMessage ?? "Unknown error")"
+            }
+            for volumeID in result.affectedVolumeIDs {
+                if let volume = volume(id: volumeID) {
+                    enqueueScan(volume)
+                } else if let fetched = try await store.volume(id: volumeID) {
+                    enqueueScan(fetched)
+                }
+            }
+        } catch {
+            await reloadScheduledActions()
+            report(error)
+        }
+    }
+
+    func isScheduledActionInFlight(_ action: ScheduledAction) -> Bool {
+        scheduledActionInFlightIDs.contains(action.id)
+    }
+
+    func isScheduledActionSourceMissing(_ action: ScheduledAction) -> Bool {
+        missingScheduledActionIDs.contains(action.id)
     }
 
     // MARK: - Export

@@ -279,7 +279,10 @@ private struct EntryTableView: View {
                         reveal(entry: entry)
                     }
                     .disabled(!canReveal(entry: entry))
-                    if let volume = model.selectedVolume, volume.kind == .folder || volume.kind == .removable {
+                    if let volume = model.selectedVolume,
+                       (volume.kind == .folder || volume.kind == .removable),
+                       !entry.relativePath.isEmpty,
+                       !entry.isTombstone {
                         Divider()
                         Button("Schedule Delete…", role: .destructive) {
                             model.presentScheduleDelete(entry: entry, volumeID: volume.id)

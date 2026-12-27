@@ -87,73 +87,78 @@ struct SidebarView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    ForEach(model.volumes) { volume in
-                        let snapshots = model.snapshotsByVolume[volume.id] ?? []
-                        Section {
-                            if snapshots.isEmpty {
-                                Text("Not scanned yet")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.leading, 6)
-                            } else {
-                                ForEach(Array(snapshots.enumerated()), id: \.element.id) { index, snapshot in
-                                    SnapshotRow(
-                                        snapshot: snapshot,
-                                        volumeName: volume.name,
-                                        isLatest: index == 0,
-                                        isSelected: !model.showingScheduledActions && model.selectedSnapshotID == snapshot.id
-                                    )
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        Task { await model.selectSnapshot(snapshot) }
-                                    }
-                                    .contextMenu {
-                                        Button("Rescan \(volume.name)") { model.rescan(volume: volume) }
-                                        Button("Compare Snapshots…") { model.sheet = .compareSnapshots }
-                                        Divider()
-                                        Button("Delete Snapshot…", role: .destructive) {
-                                            deleteTarget = .snapshot(snapshot, volume)
-                                        }
-                                    }
-                                }
-                            }
-                        } header: {
-                            HStack(spacing: 8) {
-                                Image(systemName: volumeSymbolName(volume.kind))
-                                    .foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(volume.name)
-                                        .font(.headline)
-                                        .lineLimit(1)
-                                    Text(volume.kind.displayName)
-                                        .font(.caption2)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(model.volumes) { volume in
+                            let snapshots = model.snapshotsByVolume[volume.id] ?? []
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: volumeSymbolName(volume.kind))
                                         .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Menu {
-                                    Button("Rescan") { model.rescan(volume: volume) }
-                                    Button("Edit Volume…") { model.sheet = .editVolume(volume) }
-                                    Divider()
-                                    Button("Delete Volume…", role: .destructive) {
-                                        deleteTarget = .volume(volume)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(volume.name)
+                                            .font(.headline)
+                                            .lineLimit(1)
+                                        Text(volume.kind.displayName)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
                                     }
-                                    .disabled(model.deletionImpact(for: volume).runningCount > 0)
-                                    .help(model.deletionImpact(for: volume).runningCount > 0
-                                        ? "A scheduled action is running on this Volume"
-                                        : "Delete this Volume from the Library")
-                                } label: {
-                                    Image(systemName: "ellipsis.circle")
+                                    Spacer(minLength: 0)
+                                    Menu {
+                                        Button("Rescan") { model.rescan(volume: volume) }
+                                        Button("Edit Volume…") { model.sheet = .editVolume(volume) }
+                                        Divider()
+                                        Button("Delete Volume…", role: .destructive) {
+                                            deleteTarget = .volume(volume)
+                                        }
+                                        .disabled(model.deletionImpact(for: volume).runningCount > 0)
+                                        .help(model.deletionImpact(for: volume).runningCount > 0
+                                            ? "A scheduled action is running on this Volume"
+                                            : "Delete this Volume from the Library")
+                                    } label: {
+                                        Image(systemName: "ellipsis.circle")
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .menuIndicator(.hidden)
+                                    .fixedSize()
                                 }
-                                .menuStyle(.borderlessButton)
-                                .menuIndicator(.hidden)
-                                .fixedSize()
+                                .padding(.horizontal, 10)
+                                .padding(.top, 2)
+
+                                if snapshots.isEmpty {
+                                    Text("Not scanned yet")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 4)
+                                } else {
+                                    ForEach(snapshots) { snapshot in
+                                        SnapshotRow(
+                                            snapshot: snapshot,
+                                            volumeName: volume.name,
+                                            isLatest: snapshot.id == snapshots.first?.id,
+                                            isSelected: !model.showingScheduledActions && model.selectedSnapshotID == snapshot.id
+                                        )
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            Task { await model.selectSnapshot(snapshot) }
+                                        }
+                                        .contextMenu {
+                                            Button("Rescan \(volume.name)") { model.rescan(volume: volume) }
+                                            Button("Compare Snapshots…") { model.sheet = .compareSnapshots }
+                                            Divider()
+                                            Button("Delete Snapshot…", role: .destructive) {
+                                                deleteTarget = .snapshot(snapshot, volume)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                    }
+                                }
                             }
-                            .padding(.vertical, 2)
                         }
                     }
+                    .padding(.vertical, 8)
                 }
-                .listStyle(.sidebar)
             }
         }
         .alert(item: $deleteTarget) { target in

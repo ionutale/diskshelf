@@ -4,9 +4,9 @@
 
 **Blocked by:** 01–10.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] GLOSSARY/README/design status reflect the shipped feature accurately.
-- [ ] Full `swift test` passes; UI smoke covers scheduling offline, Not-before, online checks, approve/Run Anyway, cross-Volume Move, rescan, history, and cleanup of temporary test data.
-- [ ] `./Scripts/package-app.sh` produces a valid universal app/DMG and verifies signatures.
-- [ ] The failed GitHub Actions run cause is identified and fixed; pushed commit has a green CI run.
+- [x] GLOSSARY/README/design status reflect the shipped feature accurately.
+- [x] Full `swift test` passes; UI smoke covers scheduling offline, Not-before, online checks, approve/Run Anyway, cross-Volume Move, rescan, history, and cleanup of temporary test data.
+- [x] `./Scripts/package-app.sh` produces a valid universal app/DMG and verifies signatures.
+- [x] The failed GitHub Actions run cause is identified and fixed; pushed commit has a green CI run.

@@ -26,6 +26,16 @@ search, compare, tag, and export everything later without the source connected.
 - **Treemap** — visual disk usage map with a Physical/Logical size toggle
 - **Export** — streaming CSV (flat rows) and JSON (nested tree) for a whole
   Snapshot or selected folder; Tombstones are always included
+- **Scheduled File Actions** — queue permanent Delete or Move actions from any
+  Snapshot while a Volume is offline, optionally gate them with **Not before**,
+  and approve them explicitly once all required Volumes are online. Live
+  metadata is verified against the recorded Snapshot fingerprint (with Run
+  Anyway for metadata conflicts and hard blocks for missing sources/destination
+  folders), destinations auto-rename instead of overwriting, cross-Volume moves
+  copy → verify size and SHA-256 → delete the source across local/removable
+  disks, SMB, and FTP/FTPS, Approve All Ready runs eligible actions sequentially,
+  affected Volumes are rescanned automatically, and final actions stay in
+  History until cleared
 
 ## Requirements
 

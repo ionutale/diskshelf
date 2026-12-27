@@ -1,7 +1,7 @@
 # DiskShelf — Scheduled File Actions
 
 - **Date:** 2026-12-27
-- **Status:** draft — waiting for design approval
+- **Status:** implemented
 - **Scope:** Offline creation of scheduled Move/Delete actions, optional not-before time,
   online detection, explicit approval, execution across local/removable/SMB/FTP/FTPS
   Volumes, and automatic rescans afterward.

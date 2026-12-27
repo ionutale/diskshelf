@@ -30,6 +30,7 @@ struct ScheduledActionsView: View {
     @State private var confirmation: ActionConfirmationRequest?
     @State private var confirmingApproveAll = false
     @State private var historyFilter: HistoryFilter = .all
+    @State private var now = Date()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,63 +45,84 @@ struct ScheduledActionsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    List {
-                        Section("Pending") {
-                            if model.activeScheduledActions.isEmpty {
-                                Text("No pending scheduled actions.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.vertical, 4)
-                            } else {
-                                ForEach(model.activeScheduledActions) { action in
-                                    ScheduledActionRow(
-                                        action: action,
-                                        now: context.date,
-                                        onApprove: {
-                                            confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
-                                        },
-                                        onRunAnyway: {
-                                            confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
-                                        }
-                                    )
-                                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        Text("Pending")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
+                        if model.activeScheduledActions.isEmpty {
+                            Text("No pending scheduled actions.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(model.activeScheduledActions) { action in
+                                ScheduledActionRow(
+                                    action: action,
+                                    now: now,
+                                    onApprove: {
+                                        confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
+                                    },
+                                    onRunAnyway: {
+                                        confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
+                                    }
+                                )
+                                .padding(.horizontal, 16)
+                                .id("pending-\(action.id)")
+                                Divider()
+                                    .padding(.leading, 16)
                             }
                         }
-                        Section {
-                            if filteredHistoryActions.isEmpty {
-                                Text(historyEmptyMessage)
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.vertical, 4)
-                            } else {
-                                ForEach(filteredHistoryActions) { action in
-                                    HistoryActionRow(action: action)
+
+                        Divider()
+                            .padding(.top, 8)
+
+                        HStack(spacing: 8) {
+                            Text("History")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("History Filter", selection: $historyFilter) {
+                                ForEach(HistoryFilter.allCases) { filter in
+                                    Text(filter.title).tag(filter)
                                 }
                             }
-                        } header: {
-                            HStack(spacing: 8) {
-                                Text("History")
-                                Spacer()
-                                Picker("History Filter", selection: $historyFilter) {
-                                    ForEach(HistoryFilter.allCases) { filter in
-                                        Text(filter.title).tag(filter)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .controlSize(.small)
-                                .frame(width: 130)
-                                Button("Clear History", role: .destructive) {
-                                    Task { await model.clearScheduledActionHistory() }
-                                }
-                                .controlSize(.small)
-                                .disabled(model.finalScheduledActions.isEmpty)
-                                .help("Clear completed, failed, and cancelled actions. Pending and running actions are kept.")
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .controlSize(.small)
+                            .frame(width: 130)
+                            Button("Clear History", role: .destructive) {
+                                Task { await model.clearScheduledActionHistory() }
+                            }
+                            .controlSize(.small)
+                            .disabled(model.finalScheduledActions.isEmpty)
+                            .help("Clear completed, failed, and cancelled actions. Pending and running actions are kept.")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 6)
+
+                        if filteredHistoryActions.isEmpty {
+                            Text(historyEmptyMessage)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(filteredHistoryActions) { action in
+                                HistoryActionRow(action: action)
+                                    .padding(.horizontal, 16)
+                                    .id("history-\(action.id)")
+                                Divider()
+                                    .padding(.leading, 16)
                             }
                         }
                     }
-                    .listStyle(.inset)
+                    .padding(.vertical, 4)
                 }
             }
         }
@@ -123,6 +145,13 @@ struct ScheduledActionsView: View {
             }
         } message: { request in
             Text(confirmationMessage(for: request))
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                now = Date()
+            }
         }
     }
 

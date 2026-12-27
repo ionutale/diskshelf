@@ -68,6 +68,10 @@ _Avoid_: timer, cron, run-at
 A state where the live source no longer matches the recorded Snapshot fingerprint (or is missing), requiring an explicit override and confirmation before execution.
 _Avoid_: stale error, validation warning
 
+**Volume Availability**:
+Whether a required Volume is currently reachable (online) or not (offline with a reason), checked when Scheduled Actions opens, on Refresh, and before execution.
+_Avoid_: connection state, mount status
+
 **Action History**:
 Finalized Scheduled Actions (completed, failed, or cancelled) retained for review until cleared.
 _Avoid_: log, audit trail

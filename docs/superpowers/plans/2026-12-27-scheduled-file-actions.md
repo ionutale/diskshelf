@@ -1,5 +1,7 @@
 # DiskShelf Scheduled File Actions Implementation Plan
 
+**Status:** implemented (tickets `issues/01`–`issues/11`).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let users queue Move/Delete actions while a Volume is offline, with optional Not-before time, online checks, explicit approval/conflict override, permanent-delete warnings, cross-Volume execution across all source kinds, and automatic post-action rescans.

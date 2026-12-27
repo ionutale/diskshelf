@@ -1,0 +1,64 @@
+# DiskShelf
+
+DiskShelf is a lightweight, offline-first macOS disk catalog. Scan removable
+disks, local folders, SMB shares, and FTP/FTPS servers once, then browse,
+search, compare, tag, and export everything later without the source connected.
+
+## Features
+
+- **SQLite catalog** — one Library stores Volumes, immutable Snapshots,
+  Entries, tags, notes, and on-demand content hashes
+- **Sources** — local/removable disks, local folders, SMB shares (mounted via
+  macOS NetFS), and FTP/FTPS servers
+- **Rich metadata** — name, path, type/UTI/MIME, extension, logical and physical
+  size, created/modified/accessed/deleted timestamps, permissions, owner/group,
+  flags, symlink target, file ID/inode, and volume metadata
+- **Snapshots & tombstones** — every Scan writes a complete immutable Snapshot;
+  missing entries become Tombstones with a deletion timestamp
+- **Search & filters** — offline substring search on name, path, kind, tags,
+  notes, combined with size/date/kind/Volume/Snapshot filters
+- **Snapshot Diff** — Added, Removed, Changed, and Moved entries between two
+  Snapshots
+- **Duplicate Finder** — size prefilter + on-demand SHA-256 hashing for the
+  selected Snapshot(s)
+- **Tags & notes** — free-form tags with optional color and plain-text notes,
+  shared across Snapshots by Volume + relative path
+- **Treemap** — visual disk usage map with a Physical/Logical size toggle
+- **Export** — streaming CSV (flat rows) and JSON (nested tree) for a whole
+  Snapshot or selected folder; Tombstones are always included
+
+## Requirements
+
+- macOS 14 or later
+- Xcode 16+ / Swift 6 (built with Xcode 27.3 on macOS 27.3)
+
+## Build & run
+
+```sh
+swift build
+swift test
+swift run DiskShelf
+```
+
+Build a Release app bundle and DMG:
+
+```sh
+./Scripts/package-app.sh
+```
+
+Artifacts are written to `dist/`.
+
+## Library storage
+
+The Library lives at:
+
+```text
+~/Library/Application Support/DiskShelf/library.sqlite
+```
+
+It is a single SQLite database. Remote passwords are stored only in the macOS
+Keychain, never in SQLite.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

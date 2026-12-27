@@ -223,6 +223,21 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(unixLink.symlinkTarget, "Photos")
     }
 
+    func testDefaultContentHasherLocalAndUnavailableSMB() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("abc".utf8).write(to: root.appendingPathComponent("file.txt"))
+        let localVolume = Volume(kind: .folder, name: "Local", identityKey: "local:test", endpoint: root.path)
+        let localEntry = entry(id: 1, snapshotID: 1, path: "file.txt", size: 3)
+        let hasher = DefaultContentHasher(credentialStore: InMemoryCredentialStore())
+        let hash = try await hasher.hash(entry: localEntry, volume: localVolume, isCancelled: { false })
+        XCTAssertEqual(hash?.count, 64)
+
+        let smbVolume = Volume(kind: .smb, name: "SMB", identityKey: "smb:x/y", endpoint: "smb://x/y")
+        let smbHash = try await hasher.hash(entry: localEntry, volume: smbVolume, isCancelled: { false })
+        XCTAssertNil(smbHash)
+    }
+
     func testFTPURLBuilderIdentitySMBAndCredentialStore() throws {
         let config = FTPConfiguration(scheme: "ftps", host: "ftp.example.com", port: 2121, username: "user", password: "secret", rootPath: "/pub/root/")
         XCTAssertEqual(config.identityKey, "ftps://ftp.example.com:2121/pub/root")

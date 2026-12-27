@@ -177,11 +177,11 @@ public struct FTPClient: Sendable {
 
 public struct DefaultContentHasher: ContentHasher {
     public let credentialStore: any CredentialStore
-    public let mountProvider: (@Sendable (Volume) throws -> URL?)?
+    public let smbMounter: (any SMBMounting)?
 
-    public init(credentialStore: any CredentialStore, mountProvider: (@Sendable (Volume) throws -> URL?)? = nil) {
+    public init(credentialStore: any CredentialStore, smbMounter: (any SMBMounting)? = nil) {
         self.credentialStore = credentialStore
-        self.mountProvider = mountProvider
+        self.smbMounter = smbMounter
     }
 
     public func hash(entry: Entry, volume: Volume, isCancelled: @Sendable () -> Bool) async throws -> String? {
@@ -205,7 +205,21 @@ public struct DefaultContentHasher: ContentHasher {
             let client = FTPClient(configuration: config)
             return try client.hashFile(relativePath: entry.relativePath, isCancelled: isCancelled)
         case .smb:
-            return nil
+            guard let smbMounter,
+                  let target = SMBTarget.parseEndpoint(volume.endpoint) else { return nil }
+            let password = try credentialStore.password(forKey: Self.key(for: volume))
+            let mountPoint = try LibraryPaths.mountsDirectory().appendingPathComponent("hash-" + volume.uuid, isDirectory: true)
+            try? FileManager.default.removeItem(at: mountPoint)
+            let mounted = try smbMounter.mount(
+                host: target.host,
+                share: target.share,
+                username: volume.username,
+                password: password,
+                mountPoint: mountPoint
+            )
+            defer { smbMounter.unmount(mounted) }
+            let fileURL = entry.relativePath.isEmpty ? mounted : mounted.appendingPathComponent(entry.relativePath)
+            return try FileHasher.sha256(url: fileURL, isCancelled: isCancelled)
         }
     }
 

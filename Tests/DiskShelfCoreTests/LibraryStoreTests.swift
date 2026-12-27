@@ -198,9 +198,11 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(matched.map(\.id), [volume.id])
         volume.name = "Renamed Share"
         volume.updatedAt = Date(timeIntervalSince1970: 5000)
+        volume.exclusions = ["*.tmp", "Library/Caches"]
         try await store.updateVolume(volume)
         let renamed = try await store.volume(id: volume.id)
         XCTAssertEqual(renamed?.name, "Renamed Share")
+        XCTAssertEqual(renamed?.exclusions, ["*.tmp", "Library/Caches"])
         try await store.updateVolumeLastScanned(volumeID: volume.id, at: Date(timeIntervalSince1970: 6000))
         let rescanned = try await store.volume(id: volume.id)
         XCTAssertEqual(rescanned?.lastScannedAt, Date(timeIntervalSince1970: 6000))

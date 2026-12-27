@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import DiskShelfCore
 
 private struct TestFailure: Error {}
@@ -547,7 +548,10 @@ final class ExecutorHardeningTests: IsolatedTestCase {
 final class LibraryPathsHardeningTests: IsolatedTestCase {
     func testMountsDirectoryIsCanonicalTempLocationOutsideApplicationSupport() throws {
         let mounts = try LibraryPaths.mountsDirectory()
-        XCTAssertEqual(mounts.path, mounts.resolvingSymlinksInPath().standardizedFileURL.path)
+        var resolved = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        XCTAssertNotNil(realpath(mounts.path, &resolved))
+        XCTAssertEqual(mounts.path, String(cString: resolved))
+        XCTAssertFalse(mounts.path.hasPrefix("/var/"), mounts.path)
         XCTAssertFalse(mounts.path.contains("/Library/Application Support/DiskShelf/Mounts"), mounts.path)
         let temp = LibraryPaths.tempDirectory()
         XCTAssertEqual(mounts.path, temp.appendingPathComponent("Mounts", isDirectory: true).path)

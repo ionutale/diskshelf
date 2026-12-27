@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum LibraryPaths {
     private static let overrideLock = NSLock()
@@ -58,6 +59,12 @@ public enum LibraryPaths {
     }
 
     private static func canonicalURL(_ url: URL) -> URL {
-        url.resolvingSymlinksInPath().standardizedFileURL
+        // Foundation's resolvingSymlinksInPath does not resolve the `/var` firmlink
+        // on macOS, while NetFS rejects non-canonical mount paths with ELOOP.
+        if let resolved = realpath(url.path, nil) {
+            defer { free(resolved) }
+            return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        }
+        return url.standardizedFileURL
     }
 }

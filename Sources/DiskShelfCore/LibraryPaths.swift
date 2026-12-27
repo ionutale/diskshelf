@@ -38,10 +38,13 @@ public enum LibraryPaths {
         return dir
     }
 
+    /// NetFS refuses SMB mount points inside `~/Library/Application Support` (EPERM),
+    /// and also requires canonical paths (no `/var`/`/tmp` symlink prefixes). Keep
+    /// transient DiskShelf mount directories in the user's canonical temporary folder.
     public static func mountsDirectory() throws -> URL {
-        let dir = try ensureApplicationSupportDirectory().appendingPathComponent("Mounts", isDirectory: true)
+        let dir = tempDirectory().appendingPathComponent("Mounts", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return canonicalURL(dir)
     }
 
     public static func tempDirectory() -> URL {
@@ -51,6 +54,10 @@ public enum LibraryPaths {
         let base = override ?? FileManager.default.temporaryDirectory
         let dir = base.appendingPathComponent("DiskShelf", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return canonicalURL(dir)
+    }
+
+    private static func canonicalURL(_ url: URL) -> URL {
+        url.resolvingSymlinksInPath().standardizedFileURL
     }
 }

@@ -544,6 +544,19 @@ final class ExecutorHardeningTests: IsolatedTestCase {
     }
 }
 
+final class LibraryPathsHardeningTests: IsolatedTestCase {
+    func testMountsDirectoryIsCanonicalTempLocationOutsideApplicationSupport() throws {
+        let mounts = try LibraryPaths.mountsDirectory()
+        XCTAssertEqual(mounts.path, mounts.resolvingSymlinksInPath().standardizedFileURL.path)
+        XCTAssertFalse(mounts.path.contains("/Library/Application Support/DiskShelf/Mounts"), mounts.path)
+        let temp = LibraryPaths.tempDirectory()
+        XCTAssertEqual(mounts.path, temp.appendingPathComponent("Mounts", isDirectory: true).path)
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mounts.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+    }
+}
+
 final class SMBDiscoveryHardeningTests: IsolatedTestCase {
     func testServerAddressParsesFinderStyleInputs() throws {
         let bare = try SMBServerAddress.parse("192.168.1.14")

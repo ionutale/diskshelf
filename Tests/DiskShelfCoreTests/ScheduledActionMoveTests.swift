@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class ScheduledActionMoveTests: XCTestCase {
+final class ScheduledActionMoveTests: IsolatedTestCase {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DiskShelfMoves-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -343,22 +343,16 @@ final class ScheduledActionMoveTests: XCTestCase {
             destinationPath: "Folder/Sub/FolderDestination"
         )
 
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: action.id,
-                store: store,
-                backendFactory: localFactory()
-            )
-            XCTFail("Expected destination-inside-source rejection")
-        } catch let error as DiskShelfError {
-            guard case .invalidInput(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("inside the source"), message)
-        }
+        let result = try await ScheduledActionExecutor.execute(
+            actionID: action.id,
+            store: store,
+            backendFactory: localFactory()
+        )
+        XCTAssertEqual(result.action.status, .failed)
+        XCTAssertTrue(result.action.errorMessage?.contains("inside the source") == true, result.action.errorMessage ?? "")
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("a.txt").path))
         let storedStatus = try await store.scheduledAction(id: action.id)?.status
-        XCTAssertEqual(storedStatus, .pending)
+        XCTAssertEqual(storedStatus, .failed)
     }
 
     func testMoveNotBeforeGatingPreventsEarlyMove() async throws {
@@ -395,8 +389,11 @@ final class ScheduledActionMoveTests: XCTestCase {
                 backendFactory: localFactory()
             )
             XCTFail("Expected early move to be rejected")
-        } catch {
-            // expected
+        } catch let error as DiskShelfError {
+            guard case .invalidInput(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("not due until"), message)
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
         let status = try await store.scheduledAction(id: action.id)?.status
@@ -493,7 +490,7 @@ private final class FailingRenameBackend: FileOperationBackend, @unchecked Senda
     func close() {}
 }
 
-final class ScheduledActionMoveRulesTests: XCTestCase {
+final class ScheduledActionMoveRulesTests: IsolatedTestCase {
     func testDestinationPathCombinesFolderAndFilename() throws {
         XCTAssertEqual(try ScheduledActionRules.destinationPath(folder: "", filename: "a.txt"), "a.txt")
         XCTAssertEqual(try ScheduledActionRules.destinationPath(folder: "/", filename: "a.txt"), "a.txt")
@@ -541,59 +538,59 @@ final class ScheduledActionMoveRulesTests: XCTestCase {
     func testUniqueDestinationPathAutoRenameVariants() throws {
         // No collision.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "report.pdf") { _ in false },
+            try ScheduledActionRules.uniqueDestinationPath(for: "report.pdf") { _ in false },
             "report.pdf"
         )
         // Basic extension.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "report.pdf") { $0 == "report.pdf" },
+            try ScheduledActionRules.uniqueDestinationPath(for: "report.pdf") { $0 == "report.pdf" },
             "report 2.pdf"
         )
         // Skips occupied numbered names.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "report.pdf") {
+            try ScheduledActionRules.uniqueDestinationPath(for: "report.pdf") {
                 ["report.pdf", "report 2.pdf", "report 3.pdf"].contains($0)
             },
             "report 4.pdf"
         )
         // Folder without extension.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "Photos") { $0 == "Photos" },
+            try ScheduledActionRules.uniqueDestinationPath(for: "Photos") { $0 == "Photos" },
             "Photos 2"
         )
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "Photos") { ["Photos", "Photos 2"].contains($0) },
+            try ScheduledActionRules.uniqueDestinationPath(for: "Photos") { ["Photos", "Photos 2"].contains($0) },
             "Photos 3"
         )
         // Nested path.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "Archive/2026/report.pdf") { $0 == "Archive/2026/report.pdf" },
+            try ScheduledActionRules.uniqueDestinationPath(for: "Archive/2026/report.pdf") { $0 == "Archive/2026/report.pdf" },
             "Archive/2026/report 2.pdf"
         )
         // Hidden file without extension.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: ".bashrc") { $0 == ".bashrc" },
+            try ScheduledActionRules.uniqueDestinationPath(for: ".bashrc") { $0 == ".bashrc" },
             ".bashrc 2"
         )
         // Hidden file with extension.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: ".env.local") { $0 == ".env.local" },
+            try ScheduledActionRules.uniqueDestinationPath(for: ".env.local") { $0 == ".env.local" },
             ".env 2.local"
         )
         // Multiple extensions: insert before the final extension.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "archive.tar.gz") { $0 == "archive.tar.gz" },
+            try ScheduledActionRules.uniqueDestinationPath(for: "archive.tar.gz") { $0 == "archive.tar.gz" },
             "archive.tar 2.gz"
         )
         // Package directory.
         XCTAssertEqual(
-            ScheduledActionRules.uniqueDestinationPath(for: "Photos.app") { $0 == "Photos.app" },
+            try ScheduledActionRules.uniqueDestinationPath(for: "Photos.app") { $0 == "Photos.app" },
             "Photos 2.app"
         )
     }
 }
 
-final class MoveEvaluatorTests: XCTestCase {
+final class MoveEvaluatorTests: IsolatedTestCase {
     private let modified = Date(timeIntervalSince1970: 1000)
 
     private func moveAction(status: ScheduledActionStatus = .pending, errorMessage: String? = nil, destinationPath: String = "Archive/file.txt") -> ScheduledAction {
@@ -705,7 +702,7 @@ final class MoveEvaluatorTests: XCTestCase {
         XCTAssertFalse(overrideButParentMissing.canRunAnyway)
     }
 
-    func testOfflineDestinationKeepsActionPending() {
+    func testOfflineDestinationPreservesConflictState() {
         let evaluation = ScheduledActionEvaluator.evaluate(
             action: moveAction(status: .conflict, errorMessage: "Conflict: old"),
             availability: .online,
@@ -714,8 +711,8 @@ final class MoveEvaluatorTests: XCTestCase {
             destinationAvailability: .offline(reason: "not mounted"),
             destinationParentLive: nil
         )
-        XCTAssertEqual(evaluation.action.status, .pending)
-        XCTAssertNil(evaluation.action.errorMessage)
+        XCTAssertEqual(evaluation.action.status, .conflict)
+        XCTAssertEqual(evaluation.action.errorMessage, "Conflict: old")
         XCTAssertFalse(evaluation.isMissingDestinationParent)
     }
 

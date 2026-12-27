@@ -108,7 +108,7 @@ public actor LibraryStore {
             groupName: stmt.string(offset + 21),
             flags: EntryFlags(rawValue: stmt.int64(offset + 22)),
             symlinkTarget: stmt.string(offset + 23),
-            fileID: stmt.optionalInt64(offset + 24).map { UInt64($0) },
+            fileID: stmt.optionalInt64(offset + 24).flatMap { $0 >= 0 ? UInt64($0) : nil },
             isTombstone: stmt.bool(offset + 25)
         )
     }
@@ -181,14 +181,32 @@ public actor LibraryStore {
     }
 
     public func deleteVolume(id: Int64) throws {
-        let runningCount = try scheduledActionCount(volumeID: id, status: .running)
-        guard runningCount == 0 else {
-            throw DiskShelfError.invalidInput("Cannot delete a Volume while one of its scheduled actions is running.")
+        try db.transaction {
+            let runningCount = try scheduledActionCount(volumeID: id, status: .running)
+            guard runningCount == 0 else {
+                throw DiskShelfError.invalidInput("Cannot delete a Volume while one of its scheduled actions is running.")
+            }
+            guard try scheduledActionCleanupPendingCount(volumeID: id) == 0 else {
+                throw DiskShelfError.invalidInput("Cannot delete a Volume while a partial temporary copy is awaiting cleanup.")
+            }
+            let stmt = try db.prepare("DELETE FROM volumes WHERE id = ?")
+            stmt.bind(1, id)
+            try stmt.step()
+            stmt.finalize()
         }
-        let stmt = try db.prepare("DELETE FROM volumes WHERE id = ?")
+    }
+
+    private func scheduledActionCleanupPendingCount(volumeID: Int64) throws -> Int {
+        let stmt = try db.prepare("""
+        SELECT COUNT(*) FROM scheduled_actions
+        WHERE status = 'failed' AND working_temp_path IS NOT NULL AND working_temp_path != ''
+          AND (source_volume_id = ? OR destination_volume_id = ?)
+        """)
         defer { stmt.finalize() }
-        stmt.bind(1, id)
-        try stmt.step()
+        stmt.bind(1, volumeID)
+        stmt.bind(2, volumeID)
+        guard try stmt.step() else { return 0 }
+        return stmt.int(0)
     }
 
     private func scheduledActionCount(volumeID: Int64, status: ScheduledActionStatus) throws -> Int {
@@ -228,6 +246,7 @@ public actor LibraryStore {
                 break
             }
         }
+        impact.cleanupPendingCount = try scheduledActionCleanupPendingCount(volumeID: volumeID)
         return impact
     }
 
@@ -395,7 +414,7 @@ public actor LibraryStore {
                 insertEntry.bind(21, entry.groupName)
                 insertEntry.bind(22, entry.flags.rawValue)
                 insertEntry.bind(23, entry.symlinkTarget)
-                insertEntry.bind(24, entry.fileID.map { Int64($0) })
+                insertEntry.bind(24, entry.fileID)
                 insertEntry.bind(25, entry.isTombstone)
                 try insertEntry.step()
             }
@@ -892,7 +911,7 @@ public actor LibraryStore {
     // MARK: - Scheduled Actions
 
     private static let scheduledActionColumns = """
-    id, kind, source_volume_id, source_relative_path, destination_volume_id, destination_relative_path, source_snapshot_id, source_snapshot_scanned_at, fingerprint_type, fingerprint_logical_size, fingerprint_physical_size, fingerprint_modified_at, fingerprint_file_id, fingerprint_symlink_target, fingerprint_name, created_at, not_before, status, approved_at, started_at, completed_at, resolved_destination_path, working_temp_path, error_message, result_message
+    id, kind, source_volume_id, source_relative_path, destination_volume_id, destination_relative_path, source_snapshot_id, source_snapshot_scanned_at, fingerprint_type, fingerprint_logical_size, fingerprint_physical_size, fingerprint_modified_at, fingerprint_file_id, fingerprint_symlink_target, fingerprint_name, created_at, not_before, status, approved_at, started_at, completed_at, resolved_destination_path, working_temp_path, error_message, result_message, override_conflict
     """
 
     private func decodeScheduledAction(_ stmt: SQLiteStatement, offset: Int32 = 0) throws -> ScheduledAction {
@@ -913,7 +932,7 @@ public actor LibraryStore {
             logicalSize: stmt.int64(offset + 9),
             physicalSize: stmt.int64(offset + 10),
             modifiedAt: stmt.optionalDouble(offset + 11).map(Self.date),
-            fileID: stmt.optionalInt64(offset + 12).map { UInt64($0) },
+            fileID: stmt.optionalInt64(offset + 12).flatMap { $0 >= 0 ? UInt64($0) : nil },
             symlinkTarget: stmt.string(offset + 13),
             name: stmt.string(offset + 14) ?? ""
         )
@@ -936,15 +955,16 @@ public actor LibraryStore {
             resolvedDestinationPath: stmt.string(offset + 21),
             workingTempPath: stmt.string(offset + 22),
             errorMessage: stmt.string(offset + 23),
-            resultMessage: stmt.string(offset + 24)
+            resultMessage: stmt.string(offset + 24),
+            didOverrideConflict: stmt.bool(offset + 25)
         )
     }
 
     @discardableResult
     public func insertScheduledAction(_ action: ScheduledAction) throws -> ScheduledAction {
         let stmt = try db.prepare("""
-        INSERT INTO scheduled_actions (kind, source_volume_id, source_relative_path, destination_volume_id, destination_relative_path, source_snapshot_id, source_snapshot_scanned_at, fingerprint_type, fingerprint_logical_size, fingerprint_physical_size, fingerprint_modified_at, fingerprint_file_id, fingerprint_symlink_target, fingerprint_name, created_at, not_before, status, approved_at, started_at, completed_at, resolved_destination_path, working_temp_path, error_message, result_message)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO scheduled_actions (kind, source_volume_id, source_relative_path, destination_volume_id, destination_relative_path, source_snapshot_id, source_snapshot_scanned_at, fingerprint_type, fingerprint_logical_size, fingerprint_physical_size, fingerprint_modified_at, fingerprint_file_id, fingerprint_symlink_target, fingerprint_name, created_at, not_before, status, approved_at, started_at, completed_at, resolved_destination_path, working_temp_path, error_message, result_message, override_conflict)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """)
         defer { stmt.finalize() }
         bindScheduledActionFields(action, to: stmt)
@@ -966,7 +986,7 @@ public actor LibraryStore {
         stmt.bind(9, action.fingerprint.logicalSize)
         stmt.bind(10, action.fingerprint.physicalSize)
         stmt.bind(11, action.fingerprint.modifiedAt?.timeIntervalSince1970)
-        stmt.bind(12, action.fingerprint.fileID.map { Int64($0) })
+        stmt.bind(12, action.fingerprint.fileID)
         stmt.bind(13, action.fingerprint.symlinkTarget)
         stmt.bind(14, action.fingerprint.name)
         stmt.bind(15, action.createdAt.timeIntervalSince1970)
@@ -979,6 +999,7 @@ public actor LibraryStore {
         stmt.bind(22, action.workingTempPath)
         stmt.bind(23, action.errorMessage)
         stmt.bind(24, action.resultMessage)
+        stmt.bind(25, action.didOverrideConflict)
     }
 
     public func scheduledAction(id: Int64) throws -> ScheduledAction? {
@@ -1011,33 +1032,122 @@ public actor LibraryStore {
 
     public func updateScheduledAction(_ action: ScheduledAction) throws {
         let stmt = try db.prepare("""
-        UPDATE scheduled_actions SET kind = ?, source_volume_id = ?, source_relative_path = ?, destination_volume_id = ?, destination_relative_path = ?, source_snapshot_id = ?, source_snapshot_scanned_at = ?, fingerprint_type = ?, fingerprint_logical_size = ?, fingerprint_physical_size = ?, fingerprint_modified_at = ?, fingerprint_file_id = ?, fingerprint_symlink_target = ?, fingerprint_name = ?, created_at = ?, not_before = ?, status = ?, approved_at = ?, started_at = ?, completed_at = ?, resolved_destination_path = ?, working_temp_path = ?, error_message = ?, result_message = ? WHERE id = ?
+        UPDATE scheduled_actions SET kind = ?, source_volume_id = ?, source_relative_path = ?, destination_volume_id = ?, destination_relative_path = ?, source_snapshot_id = ?, source_snapshot_scanned_at = ?, fingerprint_type = ?, fingerprint_logical_size = ?, fingerprint_physical_size = ?, fingerprint_modified_at = ?, fingerprint_file_id = ?, fingerprint_symlink_target = ?, fingerprint_name = ?, created_at = ?, not_before = ?, status = ?, approved_at = ?, started_at = ?, completed_at = ?, resolved_destination_path = ?, working_temp_path = ?, error_message = ?, result_message = ?, override_conflict = ? WHERE id = ?
         """)
         defer { stmt.finalize() }
         bindScheduledActionFields(action, to: stmt)
-        stmt.bind(25, action.id)
+        stmt.bind(26, action.id)
         try stmt.step()
+        guard db.changes == 1 else {
+            throw DiskShelfError.notFound("Scheduled action \(action.id)")
+        }
+    }
+
+    /// Atomically claims a pending/conflict action for execution.
+    /// Returns nil if another operation already changed or removed the row.
+    public func claimScheduledAction(id: Int64, at date: Date = Date(), overrideConflict: Bool = false) throws -> ScheduledAction? {
+        let stmt = try db.prepare("""
+        UPDATE scheduled_actions
+        SET status = 'running', approved_at = ?, started_at = ?, completed_at = NULL,
+            error_message = NULL, result_message = NULL, override_conflict = ?
+        WHERE id = ? AND status IN ('pending', 'conflict')
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, date.timeIntervalSince1970)
+        stmt.bind(2, date.timeIntervalSince1970)
+        stmt.bind(3, overrideConflict)
+        stmt.bind(4, id)
+        try stmt.step()
+        guard db.changes == 1 else { return nil }
+        return try scheduledAction(id: id)
+    }
+
+    /// Restores a claimed (`running`) action to its pre-claim state when preflight rejects it.
+    @discardableResult
+    public func restoreClaimedScheduledAction(_ previous: ScheduledAction) throws -> Bool {
+        guard previous.status == .pending || previous.status == .conflict else { return false }
+        let stmt = try db.prepare("""
+        UPDATE scheduled_actions
+        SET status = ?, approved_at = ?, started_at = ?, completed_at = ?, error_message = ?,
+            result_message = ?, resolved_destination_path = ?, working_temp_path = ?, override_conflict = ?
+        WHERE id = ? AND status = 'running'
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, previous.status.rawValue)
+        stmt.bind(2, previous.approvedAt?.timeIntervalSince1970)
+        stmt.bind(3, previous.startedAt?.timeIntervalSince1970)
+        stmt.bind(4, previous.completedAt?.timeIntervalSince1970)
+        stmt.bind(5, previous.errorMessage)
+        stmt.bind(6, previous.resultMessage)
+        stmt.bind(7, previous.resolvedDestinationPath)
+        stmt.bind(8, previous.workingTempPath)
+        stmt.bind(9, previous.didOverrideConflict)
+        stmt.bind(10, previous.id)
+        try stmt.step()
+        return db.changes == 1
+    }
+
+    /// Updates a pending/conflict row during refresh without overwriting running/final/cancelled rows.
+    @discardableResult
+    public func updateActiveScheduledAction(_ action: ScheduledAction) throws -> Bool {
+        let stmt = try db.prepare("""
+        UPDATE scheduled_actions
+        SET status = ?, error_message = ?, completed_at = ?
+        WHERE id = ? AND status IN ('pending', 'conflict')
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, action.status.rawValue)
+        stmt.bind(2, action.errorMessage)
+        stmt.bind(3, action.completedAt?.timeIntervalSince1970)
+        stmt.bind(4, action.id)
+        try stmt.step()
+        return db.changes == 1
+    }
+
+    /// Clears only the temporary cleanup path after a confirmed cleanup; preserves the failed history row.
+    @discardableResult
+    public func clearWorkingTempPath(id: Int64) throws -> Bool {
+        let stmt = try db.prepare("""
+        UPDATE scheduled_actions SET working_temp_path = NULL
+        WHERE id = ? AND status = 'failed' AND working_temp_path IS NOT NULL
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, id)
+        try stmt.step()
+        return db.changes == 1
     }
 
     /// Marks actions left in `running` from a previous process as failed without auto-resuming.
     @discardableResult
     public func reconcileInterruptedScheduledActions(at date: Date = Date()) throws -> [ScheduledAction] {
-        let stmt = try db.prepare("SELECT \(Self.scheduledActionColumns) FROM scheduled_actions WHERE status = 'running' ORDER BY created_at ASC, id ASC")
-        defer { stmt.finalize() }
-        var interrupted: [ScheduledAction] = []
-        while try stmt.step() {
-            interrupted.append(try decodeScheduledAction(stmt))
+        try db.transaction {
+            let select = try db.prepare("SELECT \(Self.scheduledActionColumns) FROM scheduled_actions WHERE status = 'running' ORDER BY created_at ASC, id ASC")
+            var interrupted: [ScheduledAction] = []
+            while try select.step() {
+                interrupted.append(try decodeScheduledAction(select))
+            }
+            select.finalize()
+            var reconciled: [ScheduledAction] = []
+            for var action in interrupted {
+                action.status = .failed
+                action.errorMessage = ScheduledActionRules.interruptedMessage
+                action.resultMessage = nil
+                action.completedAt = date
+                let update = try db.prepare("""
+                UPDATE scheduled_actions SET status = 'failed', error_message = ?, result_message = NULL, completed_at = ?
+                WHERE id = ? AND status = 'running'
+                """)
+                update.bind(1, action.errorMessage)
+                update.bind(2, date.timeIntervalSince1970)
+                update.bind(3, action.id)
+                try update.step()
+                update.finalize()
+                if db.changes == 1 {
+                    reconciled.append(action)
+                }
+            }
+            return reconciled
         }
-        var reconciled: [ScheduledAction] = []
-        for var action in interrupted {
-            action.status = .failed
-            action.errorMessage = ScheduledActionRules.interruptedMessage
-            action.resultMessage = nil
-            action.completedAt = date
-            try updateScheduledAction(action)
-            reconciled.append(action)
-        }
-        return reconciled
     }
 
     public func finalScheduledActions() throws -> [ScheduledAction] {
@@ -1054,10 +1164,14 @@ public actor LibraryStore {
         return result
     }
 
-    /// Deletes only final-state history rows; pending, conflict, and running actions are kept.
+    /// Deletes clearable final history rows; failed rows that still own a temporary cleanup path are retained.
     @discardableResult
     public func clearFinalScheduledActions() throws -> Int {
-        let stmt = try db.prepare("DELETE FROM scheduled_actions WHERE status IN ('completed', 'failed', 'cancelled')")
+        let stmt = try db.prepare("""
+        DELETE FROM scheduled_actions
+        WHERE status IN ('completed', 'cancelled')
+           OR (status = 'failed' AND (working_temp_path IS NULL OR working_temp_path = ''))
+        """)
         defer { stmt.finalize() }
         try stmt.step()
         return db.changes
@@ -1065,15 +1179,21 @@ public actor LibraryStore {
 
     @discardableResult
     public func cancelScheduledAction(id: Int64, at date: Date = Date()) throws -> ScheduledAction? {
-        guard let action = try scheduledAction(id: id) else { return nil }
-        guard action.status == .pending || action.status == .conflict else {
-            throw DiskShelfError.invalidInput("Only pending or conflict actions can be cancelled")
+        let stmt = try db.prepare("""
+        UPDATE scheduled_actions SET status = 'cancelled', completed_at = ?
+        WHERE id = ? AND status IN ('pending', 'conflict')
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, date.timeIntervalSince1970)
+        stmt.bind(2, id)
+        try stmt.step()
+        if db.changes == 1 {
+            return try scheduledAction(id: id)
         }
-        var updated = action
-        updated.status = .cancelled
-        updated.completedAt = date
-        try updateScheduledAction(updated)
-        return updated
+        if try scheduledAction(id: id) == nil {
+            return nil
+        }
+        throw DiskShelfError.invalidInput("Only pending or conflict actions can be cancelled")
     }
 
 }

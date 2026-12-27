@@ -117,13 +117,26 @@ public struct FTPClient: Sendable {
 
     public func list(relativePath: String = "") throws -> [FTPListEntry] {
         let url = FTPURLBuilder.url(configuration: configuration, relativePath: relativePath, isDirectory: true)
-        let box = FTPDataBox()
-        let code = try perform(url: url, writeBox: box, progress: nil)
-        guard code.rawValue == 0 else {
-            throw DiskShelfError.ftp(String(cString: ds_curl_strerror(code)))
+        let requests: [String?] = ["MLSD", "LIST -a", nil]
+        var lastError: Error = DiskShelfError.ftp("Unable to list /" + relativePath)
+        for request in requests {
+            let box = FTPDataBox()
+            let code = try perform(url: url, writeBox: box, progress: nil, customRequest: request, timeout: 30)
+            if code.rawValue == 0 {
+                let text = String(decoding: box.data, as: UTF8.self)
+                do {
+                    return try FTPListingParser.parseStrict(text)
+                } catch {
+                    lastError = error
+                    continue
+                }
+            }
+            let message = String(cString: ds_curl_strerror(code))
+            lastError = (code.rawValue == 19 || code.rawValue == 78)
+                ? DiskShelfError.ftpNotFound(message)
+                : DiskShelfError.ftp(message)
         }
-        let text = String(decoding: box.data, as: UTF8.self)
-        return FTPListingParser.parse(text)
+        throw lastError
     }
 
     public func hashFile(relativePath: String, isCancelled: @Sendable () -> Bool = { false }) throws -> String? {
@@ -156,6 +169,9 @@ public struct FTPClient: Sendable {
     }
 
     public func download(relativePath: String, to localURL: URL) throws {
+        guard !FileManager.default.fileExists(atPath: localURL.path) else {
+            throw DiskShelfError.ftp("Refusing to overwrite existing local file: \(localURL.path)")
+        }
         guard let handle = ds_curl_easy_init() else {
             throw DiskShelfError.ftp("Unable to initialize libcurl")
         }
@@ -178,15 +194,48 @@ public struct FTPClient: Sendable {
             }
         }
         if code.rawValue != 0 {
-            try? FileManager.default.removeItem(at: localURL)
             throw DiskShelfError.ftp(String(cString: ds_curl_strerror(code)))
         }
+    }
+
+    /// Returns a hidden temporary remote path next to the desired destination.
+    public static func uploadTemporaryPath(near desiredRelativePath: String) throws -> String {
+        let normalized = try ScheduledActionRules.validateRelativePath(desiredRelativePath)
+        let parent = ScheduledActionRules.parentFolder(of: normalized)
+        let tempName = ".diskshelf-partial-\(UUID().uuidString.lowercased())"
+        return parent.isEmpty ? tempName : parent + "/" + tempName
     }
 
     public func upload(from localURL: URL, to relativePath: String) throws {
         guard FileManager.default.fileExists(atPath: localURL.path) else {
             throw DiskShelfError.ftp("Local file does not exist for upload: \(localURL.path)")
         }
+        let normalized = try ScheduledActionRules.validateRelativePath(relativePath)
+        let tempRelative = try Self.uploadTemporaryPath(near: normalized)
+        do {
+            try uploadDirect(from: localURL, to: tempRelative)
+        } catch {
+            try? deleteFile(relativePath: tempRelative)
+            throw error
+        }
+        do {
+            // Re-check just before renaming so an upload never overwrites a destination
+            // that appeared while the temporary upload was in progress.
+            let parent = ScheduledActionRules.parentFolder(of: normalized)
+            let name = normalized.split(separator: "/").last.map(String.init) ?? normalized
+            let entries = try list(relativePath: parent)
+            if entries.contains(where: { $0.name == name || FTPListingParser.namesCollide($0.name, name) }) {
+                try? deleteFile(relativePath: tempRelative)
+                throw DiskShelfError.ftp("Destination already exists: /\(normalized)")
+            }
+            try rename(from: tempRelative, to: normalized)
+        } catch {
+            try? deleteFile(relativePath: tempRelative)
+            throw error
+        }
+    }
+
+    private func uploadDirect(from localURL: URL, to relativePath: String) throws {
         guard let handle = ds_curl_easy_init() else {
             throw DiskShelfError.ftp("Unable to initialize libcurl")
         }
@@ -251,7 +300,7 @@ public struct FTPClient: Sendable {
                         credentialsPointer,
                         configuration.useTLS ? 1 : 0,
                         30,
-                        0,
+                        30,
                         buffer.baseAddress,
                         Int32(count)
                     )
@@ -263,7 +312,13 @@ public struct FTPClient: Sendable {
         }
     }
 
-    private func perform(url: String, writeBox: AnyObject, progress: FTPProgressBox?) throws -> CURLcode {
+    private func perform(
+        url: String,
+        writeBox: AnyObject,
+        progress: FTPProgressBox?,
+        customRequest: String? = nil,
+        timeout: Int = 0
+    ) throws -> CURLcode {
         guard let handle = ds_curl_easy_init() else {
             throw DiskShelfError.ftp("Unable to initialize libcurl")
         }
@@ -279,16 +334,33 @@ public struct FTPClient: Sendable {
         } else {
             transportURL = url
         }
-        transportURL.withCString { urlPointer in
+        let configureCode = transportURL.withCString { urlPointer in
             credentials.withCString { credentialsPointer in
-                ds_curl_configure(handle, urlPointer, credentialsPointer, configuration.useTLS ? 1 : 0, 30, 0)
+                ds_curl_configure(handle, urlPointer, credentialsPointer, configuration.useTLS ? 1 : 0, 30, timeout)
+            }
+        }
+        guard configureCode == CURLE_OK else {
+            throw DiskShelfError.ftp(String(cString: ds_curl_strerror(configureCode)))
+        }
+        if let customRequest {
+            let requestCode = customRequest.withCString { pointer in
+                ds_curl_set_custom_request(handle, pointer)
+            }
+            guard requestCode == CURLE_OK else {
+                throw DiskShelfError.ftp(String(cString: ds_curl_strerror(requestCode)))
             }
         }
         let writePointer = Unmanaged.passUnretained(writeBox).toOpaque()
-        ds_curl_set_write_callback(handle, ftpWriteCallback, writePointer)
+        let writeCode = ds_curl_set_write_callback(handle, ftpWriteCallback, writePointer)
+        guard writeCode == CURLE_OK else {
+            throw DiskShelfError.ftp(String(cString: ds_curl_strerror(writeCode)))
+        }
         if let progress {
             let progressPointer = Unmanaged.passUnretained(progress).toOpaque()
-            ds_curl_set_xferinfo_callback(handle, ftpProgressCallback, progressPointer)
+            let progressCallbackCode = ds_curl_set_xferinfo_callback(handle, ftpProgressCallback, progressPointer)
+            guard progressCallbackCode == CURLE_OK else {
+                throw DiskShelfError.ftp(String(cString: ds_curl_strerror(progressCallbackCode)))
+            }
         }
         let code = ds_curl_perform(handle)
         if progress?.isCancelled() == true {
@@ -312,37 +384,39 @@ public struct DefaultContentHasher: ContentHasher {
         case .folder, .removable:
             return try await LocalContentHasher().hash(entry: entry, volume: volume, isCancelled: isCancelled)
         case .ftp, .ftps:
-            guard let url = URL(string: volume.endpoint), let host = url.host else { return nil }
-            let scheme = volume.kind == .ftps ? "ftps" : "ftp"
-            let port = url.port ?? 21
-            let rootPath = url.path.isEmpty ? "/" : url.path
+            guard let parsed = VolumeIdentity.parseFTPEndpoint(volume.endpoint) else { return nil }
             let password = try credentialStore.password(forKey: Self.key(for: volume))
             let config = FTPConfiguration(
-                scheme: scheme,
-                host: host,
-                port: port,
+                scheme: parsed.scheme,
+                host: parsed.host,
+                port: parsed.port,
                 username: volume.username ?? "anonymous",
                 password: password,
-                rootPath: rootPath
+                rootPath: parsed.rootPath
             )
             let client = FTPClient(configuration: config)
             return try client.hashFile(relativePath: entry.relativePath, isCancelled: isCancelled)
         case .smb:
             guard let smbMounter,
-                  let target = SMBTarget.parseEndpoint(volume.endpoint) else { return nil }
-            let password = try credentialStore.password(forKey: Self.key(for: volume))
-            let mountPoint = try LibraryPaths.mountsDirectory().appendingPathComponent("hash-" + volume.uuid, isDirectory: true)
-            try? FileManager.default.removeItem(at: mountPoint)
+                  let target = SMBTarget.parseEndpoint(volume.endpoint),
+                  entry.entryType == .file else { return nil }
+            let username = SMBAccount.normalizedUsername(volume.username)
+            let password = username == nil ? nil : try credentialStore.password(forKey: Self.key(for: volume))
+            let mountPoint = try LibraryPaths.mountsDirectory()
+                .appendingPathComponent("hash-\(volume.uuid)-\(UUID().uuidString.lowercased())", isDirectory: true)
             let mounted = try smbMounter.mount(
                 host: target.host,
                 share: target.share,
-                username: volume.username,
+                username: username,
                 password: password,
                 mountPoint: mountPoint
             )
-            defer { smbMounter.unmount(mounted) }
-            let fileURL = entry.relativePath.isEmpty ? mounted : mounted.appendingPathComponent(entry.relativePath)
-            return try FileHasher.sha256(url: fileURL, isCancelled: isCancelled)
+            let backend = MountedFileBackend(rootURL: mounted) {
+                SMBMountCleanup.unmountAndCleanup(mounter: smbMounter, mountedURL: mounted, mountPoint: mountPoint)
+            }
+            defer { backend.close() }
+            guard try backend.metadata(at: entry.relativePath) != nil else { return nil }
+            return try backend.hashFile(at: entry.relativePath)
         }
     }
 
@@ -353,17 +427,14 @@ public struct DefaultContentHasher: ContentHasher {
 
 extension FTPConfiguration {
     public static func from(volume: Volume, password: String?) -> FTPConfiguration? {
-        guard let url = URL(string: volume.endpoint), let host = url.host else { return nil }
-        let scheme = volume.kind == .ftps ? "ftps" : "ftp"
-        let port = url.port ?? 21
-        let rootPath = url.path.isEmpty ? "/" : url.path
+        guard let parsed = VolumeIdentity.parseFTPEndpoint(volume.endpoint) else { return nil }
         return FTPConfiguration(
-            scheme: scheme,
-            host: host,
-            port: port,
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
             username: volume.username ?? "anonymous",
             password: password,
-            rootPath: rootPath
+            rootPath: parsed.rootPath
         )
     }
 }

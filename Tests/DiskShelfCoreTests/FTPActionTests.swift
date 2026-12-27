@@ -226,7 +226,7 @@ final class FakeFTPActionTransport: FTPActionTransport, FTPTransport, @unchecked
     }
 }
 
-final class FTPCommandBuilderTests: XCTestCase {
+final class FTPCommandBuilderTests: IsolatedTestCase {
     private let config = FTPConfiguration(
         scheme: "ftps",
         host: "ftp.example.com",
@@ -296,7 +296,7 @@ final class FTPCommandBuilderTests: XCTestCase {
     }
 }
 
-final class FTPFileBackendTests: XCTestCase {
+final class FTPFileBackendTests: IsolatedTestCase {
     private let referenceDate = Date(timeIntervalSince1970: 10_000)
 
     private func makeBackend() -> (FTPFileBackend, FakeFTPActionTransport, FTPConfiguration) {
@@ -549,7 +549,7 @@ private struct FailingFTPCredentialStore: CredentialStore {
     }
 }
 
-final class FTPAvailabilityTests: XCTestCase {
+final class FTPAvailabilityTests: IsolatedTestCase {
     private final class ConfigCollector: @unchecked Sendable {
         var configs: [FTPConfiguration] = []
     }
@@ -680,7 +680,7 @@ final class FTPAvailabilityTests: XCTestCase {
     }
 }
 
-final class FTPActionExecutorTests: XCTestCase {
+final class FTPActionExecutorTests: IsolatedTestCase {
     private let referenceDate = Date(timeIntervalSince1970: 50_000)
 
     private func makeTempDir(prefix: String = "DiskShelfFTPAction") throws -> URL {

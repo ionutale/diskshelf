@@ -546,6 +546,16 @@ public struct ActionFingerprint: Hashable, Sendable {
         self.name = entry.name
     }
 
+    public init(metadata: BackendMetadata) {
+        self.entryType = metadata.entryType
+        self.logicalSize = metadata.logicalSize
+        self.physicalSize = metadata.physicalSize
+        self.modifiedAt = metadata.modifiedAt
+        self.fileID = metadata.fileID
+        self.symlinkTarget = metadata.symlinkTarget
+        self.name = metadata.name
+    }
+
     public init(
         entryType: EntryType,
         logicalSize: Int64,
@@ -585,6 +595,7 @@ public struct ScheduledAction: Identifiable, Hashable, Sendable {
     public var workingTempPath: String?
     public var errorMessage: String?
     public var resultMessage: String?
+    public var didOverrideConflict: Bool
 
     public init(
         id: Int64 = 0,
@@ -605,7 +616,8 @@ public struct ScheduledAction: Identifiable, Hashable, Sendable {
         resolvedDestinationPath: String? = nil,
         workingTempPath: String? = nil,
         errorMessage: String? = nil,
-        resultMessage: String? = nil
+        resultMessage: String? = nil,
+        didOverrideConflict: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -626,6 +638,7 @@ public struct ScheduledAction: Identifiable, Hashable, Sendable {
         self.workingTempPath = workingTempPath
         self.errorMessage = errorMessage
         self.resultMessage = resultMessage
+        self.didOverrideConflict = didOverrideConflict
     }
 
     public var isFinal: Bool { status.isFinal }
@@ -641,12 +654,14 @@ public struct VolumeDeletionImpact: Equatable, Sendable {
     public var conflictCount: Int
     public var runningCount: Int
     public var finalCount: Int
+    public var cleanupPendingCount: Int
 
-    public init(pendingCount: Int = 0, conflictCount: Int = 0, runningCount: Int = 0, finalCount: Int = 0) {
+    public init(pendingCount: Int = 0, conflictCount: Int = 0, runningCount: Int = 0, finalCount: Int = 0, cleanupPendingCount: Int = 0) {
         self.pendingCount = pendingCount
         self.conflictCount = conflictCount
         self.runningCount = runningCount
         self.finalCount = finalCount
+        self.cleanupPendingCount = cleanupPendingCount
     }
 
     public init(actions: [ScheduledAction]) {
@@ -654,18 +669,29 @@ public struct VolumeDeletionImpact: Equatable, Sendable {
         var conflict = 0
         var running = 0
         var final = 0
+        var cleanupPending = 0
         for action in actions {
             switch action.status {
             case .pending: pending += 1
             case .conflict: conflict += 1
             case .running: running += 1
-            case .completed, .failed, .cancelled: final += 1
+            case .completed, .failed, .cancelled:
+                final += 1
+                if action.status == .failed, let temp = action.workingTempPath, !temp.isEmpty {
+                    cleanupPending += 1
+                }
             }
         }
-        self.init(pendingCount: pending, conflictCount: conflict, runningCount: running, finalCount: final)
+        self.init(
+            pendingCount: pending,
+            conflictCount: conflict,
+            runningCount: running,
+            finalCount: final,
+            cleanupPendingCount: cleanupPending
+        )
     }
 
     public var cascadeCount: Int { pendingCount + conflictCount }
     public var totalCount: Int { pendingCount + conflictCount + runningCount + finalCount }
-    public var canDelete: Bool { runningCount == 0 }
+    public var canDelete: Bool { runningCount == 0 && cleanupPendingCount == 0 }
 }

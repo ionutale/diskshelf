@@ -20,7 +20,20 @@ struct ScheduleMoveView: View {
         self.volumeID = volumeID
         _destinationVolumeID = State(initialValue: volumeID)
         _destinationFolder = State(initialValue: entry.parentPath ?? "")
-        _destinationFilename = State(initialValue: entry.name)
+        _destinationFilename = State(initialValue: Self.defaultMoveFilename(for: entry.name))
+    }
+
+    private static func defaultMoveFilename(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Moved Item" }
+        // Default to the source name auto-renamed with the standard " 2" suffix so the
+        // initial same-Volume destination is valid without requiring an immediate edit.
+        if let dot = trimmed.lastIndex(of: "."), dot != trimmed.startIndex {
+            let base = trimmed[..<dot]
+            let ext = trimmed[dot...]
+            return "\(base) 2\(ext)"
+        }
+        return trimmed + " 2"
     }
 
     private var sourceVolume: Volume? {
@@ -67,7 +80,9 @@ struct ScheduleMoveView: View {
                     sourceEndpoint: sourceVolume.endpoint,
                     sourceRelativePath: entry.relativePath,
                     destinationEndpoint: destinationVolume.endpoint,
-                    destinationRelativePath: destination
+                    destinationRelativePath: destination,
+                    sourceUsername: sourceVolume.username,
+                    destinationUsername: destinationVolume.username
                 )
             }
             return .success(destination)
@@ -88,6 +103,7 @@ struct ScheduleMoveView: View {
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(16)
             Divider()
@@ -223,6 +239,7 @@ struct ScheduleMoveView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(isSubmitting || !isValid || sourceVolume == nil || destinationVolume == nil)
             }
             .padding(16)

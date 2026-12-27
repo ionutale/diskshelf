@@ -62,6 +62,7 @@ struct SidebarView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.accentColor.opacity(0.22), in: Capsule())
+                            .help("Pending and conflicted scheduled actions; running actions are not counted")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -111,10 +112,8 @@ struct SidebarView: View {
                                         Button("Delete Volume…", role: .destructive) {
                                             deleteTarget = .volume(volume)
                                         }
-                                        .disabled(model.deletionImpact(for: volume).runningCount > 0)
-                                        .help(model.deletionImpact(for: volume).runningCount > 0
-                                            ? "A scheduled action is running on this Volume"
-                                            : "Delete this Volume from the Library")
+                                        .disabled(!model.deletionImpact(for: volume).canDelete)
+                                        .help(deleteVolumeHelp(for: volume))
                                     } label: {
                                         Image(systemName: "ellipsis.circle")
                                     }
@@ -176,15 +175,18 @@ struct SidebarView: View {
                 let snapshotCount = model.snapshotsByVolume[volume.id]?.count ?? 0
                 let impact = model.deletionImpact(for: volume)
                 if !impact.canDelete {
+                    let reason = impact.runningCount > 0
+                        ? "A scheduled action is currently running on this Volume. Wait for it to finish or fail before deleting the Volume."
+                        : "A failed cross-Volume move still has a partial temporary copy awaiting cleanup on this Volume. Bring the Volume online and refresh so cleanup can finish before deleting the Volume."
                     return Alert(
                         title: Text("Cannot Delete Volume “\(volume.name)”"),
-                        message: Text("A scheduled action is currently running on this Volume. Wait for it to finish or fail before deleting the Volume."),
+                        message: Text(reason),
                         dismissButton: .cancel()
                     )
                 }
                 var message = "This permanently removes the volume, \(snapshotCount) Snapshot(s), and all its tags and notes from the Library. The source itself is not touched."
                 if impact.cascadeCount > 0 {
-                    message += " It also removes \(impact.cascadeCount) pending scheduled action(s) for this Volume."
+                    message += " It also removes \(impact.cascadeCount) pending/conflict scheduled action(s) for this Volume."
                 }
                 if impact.finalCount > 0 {
                     message += " \(impact.finalCount) scheduled action history record(s) will also be removed."
@@ -199,6 +201,17 @@ struct SidebarView: View {
                 )
             }
         }
+    }
+
+    private func deleteVolumeHelp(for volume: Volume) -> String {
+        let impact = model.deletionImpact(for: volume)
+        if impact.runningCount > 0 {
+            return "A scheduled action is running on this Volume"
+        }
+        if impact.cleanupPendingCount > 0 {
+            return "A failed action still has a temporary copy awaiting cleanup on this Volume"
+        }
+        return "Delete this Volume from the Library"
     }
 }
 

@@ -121,9 +121,13 @@ public final class FTPFileBackend: FileOperationBackend, @unchecked Sendable {
 
     private func listEntries(at relativePath: String) throws -> [FTPListEntry] {
         let normalized = try validatedPath(relativePath, allowRoot: true)
-        return try transport.list(relativePath: normalized).filter {
-            !$0.name.isEmpty && $0.name != "." && $0.name != ".."
+        let entries = try transport.list(relativePath: normalized)
+        for entry in entries {
+            guard FTPListingParser.isValidEntryName(entry.name) else {
+                throw DiskShelfError.ftp("Invalid remote entry name in /\(normalized): \(entry.name)")
+            }
         }
+        return entries.filter { $0.name != "." && $0.name != ".." }
     }
 
     private static func metadata(from entry: FTPListEntry) -> BackendMetadata {
@@ -154,8 +158,16 @@ public final class FTPFileBackend: FileOperationBackend, @unchecked Sendable {
         }
         let parent = ScheduledActionRules.parentFolder(of: normalized)
         let name = normalized.split(separator: "/").last.map(String.init) ?? normalized
-        let entries = try listEntries(at: parent)
-        guard let entry = entries.first(where: { $0.name == name }) else {
+        let entries: [FTPListEntry]
+        do {
+            entries = try listEntries(at: parent)
+        } catch let error as DiskShelfError {
+            if case .ftpNotFound = error { return nil }
+            throw error
+        }
+        let entry = entries.first(where: { $0.name == name })
+            ?? entries.first(where: { FTPListingParser.namesCollide($0.name, name) })
+        guard let entry else {
             return nil
         }
         return Self.metadata(from: entry)
@@ -211,6 +223,9 @@ public final class FTPFileBackend: FileOperationBackend, @unchecked Sendable {
 
     public func importFile(from localURL: URL, to relativePath: String) throws {
         let normalized = try validatedPath(relativePath)
+        if try metadata(at: normalized) != nil {
+            throw DiskShelfError.ftp("Destination already exists: /\(normalized)")
+        }
         try transport.upload(from: localURL, to: normalized)
     }
 

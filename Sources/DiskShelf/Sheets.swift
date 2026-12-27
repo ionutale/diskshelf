@@ -595,6 +595,7 @@ struct ScheduleDeleteView: View {
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(16)
             Divider()
@@ -603,7 +604,7 @@ struct ScheduleDeleteView: View {
                     Text("Source")
                         .font(.headline)
                     LabeledContent("Volume", value: volume?.name ?? "Unavailable Volume")
-                    LabeledContent("Path", value: entry.relativePath.isEmpty ? "/" : entry.relativePath)
+                    LabeledContent("Path", value: entry.relativePath.isEmpty ? "/" : "/" + entry.relativePath)
                     LabeledContent("Type", value: entry.isDirectory ? (entry.isPackage ? "Package" : "Folder") : entry.entryType.displayName)
                     LabeledContent("Kind", value: entry.kind)
                     LabeledContent("Size", value: "\(formatBytes(entry.logicalSize)) (\(entry.logicalSize) bytes)")
@@ -669,6 +670,7 @@ struct ScheduleDeleteView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
+                .keyboardShortcut(.defaultAction)
                 .disabled(isSubmitting || volume == nil)
             }
             .padding(16)

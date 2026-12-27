@@ -94,31 +94,71 @@ public enum VolumeIdentity {
     public static func smbEndpoint(host: String, share: String) -> String {
         let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedShare = share.trimmingCharacters(in: CharacterSet(charactersIn: " /"))
-        return "smb://\(normalizedHost)/\(normalizedShare)"
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encodedShare = normalizedShare.addingPercentEncoding(withAllowedCharacters: allowed) ?? normalizedShare
+        let hostPart = normalizedHost.contains(":") && !normalizedHost.hasPrefix("[") ? "[\(normalizedHost)]" : normalizedHost
+        return "smb://\(hostPart)/\(encodedShare)"
+    }
+
+    private static func bracketedHost(_ host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") && !trimmed.hasSuffix("]") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
+    private static func encodedFTPPath(_ path: String) -> String {
+        let normalized = normalizeFTPPath(path)
+        if normalized == "/" { return "/" }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let encoded = segments.map { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? $0 }
+        return "/" + encoded.joined(separator: "/")
+    }
+
+    /// Parses both current percent-encoded FTP endpoints and legacy unencoded endpoints
+    /// (where raw '?'/'#' became URL query/fragment components).
+    public static func parseFTPEndpoint(_ endpoint: String) -> (scheme: String, host: String, port: Int, rootPath: String)? {
+        guard let components = URLComponents(string: endpoint),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "ftp" || scheme == "ftps",
+              let rawHost = components.host else {
+            return nil
+        }
+        let host = bracketedHost(rawHost).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !host.isEmpty else { return nil }
+        var path = components.path.isEmpty ? "/" : components.path
+        if let query = components.query, !query.isEmpty {
+            path += "?" + query
+        }
+        if let fragment = components.fragment, !fragment.isEmpty {
+            path += "#" + fragment
+        }
+        return (scheme, host, components.port ?? 21, normalizeFTPPath(path))
     }
 
     public static func ftpIdentity(scheme: String, host: String, port: Int, rootPath: String) -> String {
         let normalizedScheme = scheme.lowercased()
-        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normalizedPath = normalizeFTPPath(rootPath)
+        let normalizedHost = bracketedHost(host).lowercased()
+        let normalizedPath = encodedFTPPath(rootPath)
         return "\(normalizedScheme)://\(normalizedHost):\(port)\(normalizedPath)"
     }
 
     public static func ftpEndpoint(scheme: String, host: String, port: Int, rootPath: String) -> String {
         let normalizedScheme = scheme.lowercased()
-        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedPath = normalizeFTPPath(rootPath)
+        let normalizedHost = bracketedHost(host)
+        let normalizedPath = encodedFTPPath(rootPath)
         return "\(normalizedScheme)://\(normalizedHost):\(port)\(normalizedPath)"
     }
 
     public static func normalizeFTPPath(_ path: String) -> String {
-        var value = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.isEmpty { return "/" }
-        if !value.hasPrefix("/") { value = "/" + value }
-        while value.count > 1 && value.hasSuffix("/") {
-            value.removeLast()
-        }
-        return value
+        let value = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments = value.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if segments.isEmpty { return "/" }
+        return "/" + segments.joined(separator: "/")
     }
 
     private static func tupleString<T>(_ tuple: inout T) -> String {

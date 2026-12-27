@@ -38,7 +38,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DiskShelfCoreTests",
-            dependencies: ["DiskShelfCore"]
+            dependencies: ["DiskShelfCore", "CCurl", "DiskShelf"]
         )
     ]
 )

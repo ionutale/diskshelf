@@ -13,6 +13,8 @@ final class RecordingSMBMounter: SMBMounting, @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [Request] = []
     private var _unmounts: [String] = []
+    private var _availabilityMounts = 0
+    private var _unmountResult = true
     private var _handler: (@Sendable (Request) throws -> URL)?
 
     var handler: (@Sendable (Request) throws -> URL)? {
@@ -40,6 +42,32 @@ final class RecordingSMBMounter: SMBMounting, @unchecked Sendable {
         return _unmounts
     }
 
+    var availabilityMounts: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _availabilityMounts
+    }
+
+    var unmountResult: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _unmountResult
+        }
+        set {
+            lock.lock()
+            _unmountResult = newValue
+            lock.unlock()
+        }
+    }
+
+    func mountForAvailability(host: String, share: String, username: String?, password: String?, mountPoint: URL) throws -> URL {
+        lock.lock()
+        _availabilityMounts += 1
+        lock.unlock()
+        return try mount(host: host, share: share, username: username, password: password, mountPoint: mountPoint)
+    }
+
     func mount(host: String, share: String, username: String?, password: String?, mountPoint: URL) throws -> URL {
         let request = Request(
             host: host,
@@ -59,10 +87,13 @@ final class RecordingSMBMounter: SMBMounting, @unchecked Sendable {
         return mountPoint
     }
 
-    func unmount(_ mountPoint: URL) {
+    @discardableResult
+    func unmount(_ mountPoint: URL) -> Bool {
         lock.lock()
         _unmounts.append(mountPoint.path)
+        let result = _unmountResult
         lock.unlock()
+        return result
     }
 }
 
@@ -78,7 +109,7 @@ private struct ThrowingCredentialStore: CredentialStore {
     }
 }
 
-final class SMBAvailabilityTests: XCTestCase {
+final class SMBAvailabilityTests: IsolatedTestCase {
     private func makeTempDir(prefix: String = "DiskShelfSMB") throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -113,6 +144,7 @@ final class SMBAvailabilityTests: XCTestCase {
 
         let availability = checker.check(volume)
         XCTAssertEqual(availability, .online)
+        XCTAssertEqual(mounter.availabilityMounts, 1)
         XCTAssertEqual(mounter.requests.count, 1)
         let request = try XCTUnwrap(mounter.requests.first)
         XCTAssertEqual(request.host, "nas.local")
@@ -216,7 +248,189 @@ final class SMBAvailabilityTests: XCTestCase {
     }
 }
 
-final class SMBBackendFactoryTests: XCTestCase {
+final class SMBHardeningTests: IsolatedTestCase {
+    private func makeTempDir(prefix: String = "DiskShelfSMBHardening") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testSMBTargetIPv6SubshareEncodingRoundTripAndLegacyEndpoint() throws {
+        let target = try SMBTarget(host: "fe80::1", share: "Media #1?")
+        XCTAssertEqual(target.endpoint, "smb://[fe80::1]/Media%20%231%3F")
+        let parsed = try XCTUnwrap(SMBTarget.parseEndpoint(target.endpoint))
+        XCTAssertEqual(parsed.host, "fe80::1")
+        XCTAssertEqual(parsed.share, "Media #1?")
+        XCTAssertEqual(parsed.endpoint, target.endpoint)
+        let url = try target.makeURL()
+        XCTAssertEqual(url.host, "fe80::1")
+        XCTAssertEqual(url.scheme, "smb")
+        XCTAssertTrue(url.absoluteString.contains("Media%20%231%3F"), url.absoluteString)
+
+        let legacy = try XCTUnwrap(SMBTarget.parseEndpoint("smb://NAS/Media Library"))
+        XCTAssertEqual(legacy.host, "NAS")
+        XCTAssertEqual(legacy.share, "Media Library")
+        XCTAssertEqual(legacy.endpoint, "smb://NAS/Media%20Library")
+
+        XCTAssertNil(SMBTarget.parseEndpoint("smb:///share"))
+        XCTAssertNil(SMBTarget.parseEndpoint("smb://host/a/b"))
+        XCTAssertThrowsError(try SMBTarget(host: "host", share: "a/b"))
+        XCTAssertThrowsError(try SMBTarget(host: "ho\nst", share: "share"))
+        XCTAssertThrowsError(try SMBTarget(host: "host", share: "bad\tname"))
+
+        XCTAssertNil(SMBAccount.normalizedUsername(nil))
+        XCTAssertNil(SMBAccount.normalizedUsername(""))
+        XCTAssertNil(SMBAccount.normalizedUsername("   "))
+        XCTAssertNil(SMBAccount.normalizedUsername("guest"))
+        XCTAssertNil(SMBAccount.normalizedUsername("  GUEST  "))
+        XCTAssertEqual(SMBAccount.normalizedUsername(" alice "), "alice")
+    }
+
+    func testSMBErrorFormattingHandlesPositiveErrnoAndNegativeOSStatus() {
+        let errnoMessage = NetFSMBMounter.errorMessage(for: Int32(EACCES))
+        XCTAssertEqual(errnoMessage, String(cString: strerror(EACCES)))
+        let osStatusMessage = NetFSMBMounter.errorMessage(for: -128)
+        XCTAssertFalse(osStatusMessage.isEmpty)
+        XCTAssertFalse(osStatusMessage.contains("(null)"))
+        XCTAssertFalse(NetFSMBMounter.errorMessage(for: -999_999).contains("(null)"))
+    }
+
+    func testSMBGuestSkipsKeychainAndNormalizesGuestUsername() throws {
+        let mounter = RecordingSMBMounter()
+        let volume = Volume(
+            kind: .smb,
+            name: "Guest Share",
+            identityKey: VolumeIdentity.smbIdentity(host: "nas.local", share: "Public"),
+            endpoint: VolumeIdentity.smbEndpoint(host: "nas.local", share: "Public"),
+            username: " guest "
+        )
+        let checker = VolumeAvailabilityChecker(
+            mountedVolumes: { [] },
+            credentialStore: ThrowingCredentialStore(),
+            mounter: mounter
+        )
+        XCTAssertEqual(checker.check(volume), .online)
+        let request = try XCTUnwrap(mounter.requests.first)
+        XCTAssertNil(request.username)
+        XCTAssertNil(request.password)
+        XCTAssertEqual(mounter.availabilityMounts, 1)
+        XCTAssertEqual(mounter.unmounts.count, 1)
+    }
+
+    func testSMBUnmountFailurePreservesMountPointAndCleanupUsesRmdirOnly() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mountPoint = root.appendingPathComponent("mounted", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: mountPoint.appendingPathComponent("keep.txt"))
+
+        let mounter = RecordingSMBMounter()
+        mounter.unmountResult = false
+        XCTAssertFalse(SMBMountCleanup.unmountAndCleanup(mounter: mounter, mountedURL: mountPoint, mountPoint: mountPoint))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mountPoint.path))
+        XCTAssertEqual(mounter.unmounts, [mountPoint.path])
+
+        // A successful unmount still only removes an empty directory; non-empty dirs are never recursively deleted.
+        mounter.unmountResult = true
+        XCTAssertTrue(SMBMountCleanup.unmountAndCleanup(mounter: mounter, mountedURL: mountPoint, mountPoint: mountPoint))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mountPoint.appendingPathComponent("keep.txt").path))
+        try FileManager.default.removeItem(at: mountPoint.appendingPathComponent("keep.txt"))
+        XCTAssertTrue(SMBMountCleanup.unmountAndCleanup(mounter: mounter, mountedURL: mountPoint, mountPoint: mountPoint))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mountPoint.path))
+    }
+
+    func testSweepStaleMountPointsOnlyRemovesOwnedPrefixesWhenUnmountSucceeds() throws {
+        let mounts = try LibraryPaths.mountsDirectory()
+        let names = ["check-stale", "action-stale", "hash-stale", "scan-stale"]
+        for name in names {
+            try FileManager.default.createDirectory(at: mounts.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let unrelated = mounts.appendingPathComponent("unrelated")
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: true)
+
+        let mounter = RecordingSMBMounter()
+        SMBMountCleanup.sweepStaleMountPoints(mounter: mounter)
+        XCTAssertEqual(Set(mounter.unmounts.map { URL(fileURLWithPath: $0).lastPathComponent }), Set(names))
+        for name in names {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: mounts.appendingPathComponent(name).path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+
+        // When unmount fails, the mountpoint is left in place for a later retry.
+        for name in names {
+            try FileManager.default.createDirectory(at: mounts.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        mounter.unmountResult = false
+        SMBMountCleanup.sweepStaleMountPoints(mounter: mounter)
+        for name in names {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: mounts.appendingPathComponent(name).path))
+        }
+    }
+
+    func testDefaultContentHasherSMBUsesMountedBackendEveryTimeAndCleansUp() async throws {
+        let sharedRoot = try makeTempDir(prefix: "DiskShelfSMBHash")
+        defer { try? FileManager.default.removeItem(at: sharedRoot) }
+        let file = sharedRoot.appendingPathComponent("data.txt")
+        try Data("hash me".utf8).write(to: file)
+        let link = sharedRoot.appendingPathComponent("link.txt")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: file.path)
+
+        let mounter = RecordingSMBMounter()
+        mounter.handler = { _ in sharedRoot }
+        let credentials = InMemoryCredentialStore()
+        let volume = Volume(
+            uuid: "hash-volume",
+            kind: .smb,
+            name: "NAS",
+            identityKey: VolumeIdentity.smbIdentity(host: "nas.local", share: "Media"),
+            endpoint: VolumeIdentity.smbEndpoint(host: "nas.local", share: "Media"),
+            username: "alice"
+        )
+        try credentials.setPassword("secret", forKey: DefaultContentHasher.key(for: volume))
+        let hasher = DefaultContentHasher(credentialStore: credentials, smbMounter: mounter)
+        let fileEntry = Entry(
+            relativePath: "data.txt",
+            parentPath: "",
+            name: "data.txt",
+            depth: 1,
+            entryType: .file,
+            kind: "File",
+            logicalSize: 7
+        )
+        let digest = try await hasher.hash(entry: fileEntry, volume: volume, isCancelled: { false })
+        XCTAssertEqual(digest?.count, 64)
+        XCTAssertEqual(mounter.requests.count, 1)
+        XCTAssertEqual(mounter.unmounts.count, 1)
+        let mounts = try LibraryPaths.mountsDirectory()
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: mounts.path)) ?? []
+        XCTAssertTrue(remaining.isEmpty, "Mount directories should be cleaned up: \(remaining)")
+
+        // A live symlink substituted for a recorded file is rejected (not followed), and still unmounts.
+        let linkEntry = Entry(
+            relativePath: "link.txt",
+            parentPath: "",
+            name: "link.txt",
+            depth: 1,
+            entryType: .file,
+            kind: "File",
+            logicalSize: 7
+        )
+        do {
+            _ = try await hasher.hash(entry: linkEntry, volume: volume, isCancelled: { false })
+            XCTFail("Expected symlink refusal")
+        } catch let error as DiskShelfError {
+            guard case .fileOperation(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("symlink"), message)
+        }
+        XCTAssertEqual(mounter.unmounts.count, 2)
+        let remainingAfterLink = (try? FileManager.default.contentsOfDirectory(atPath: mounts.path)) ?? []
+        XCTAssertTrue(remainingAfterLink.isEmpty)
+    }
+}
+
+final class SMBBackendFactoryTests: IsolatedTestCase {
     private func makeTempDir(prefix: String = "DiskShelfSMBAction") throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -299,7 +513,7 @@ final class SMBBackendFactoryTests: XCTestCase {
     }
 }
 
-final class SMBActionExecutorTests: XCTestCase {
+final class SMBActionExecutorTests: IsolatedTestCase {
     private func makeTempDir(prefix: String = "DiskShelfSMBAction") throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

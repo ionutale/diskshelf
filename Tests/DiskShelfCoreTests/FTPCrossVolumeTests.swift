@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class FTPCrossVolumeTests: XCTestCase {
+final class FTPCrossVolumeTests: IsolatedTestCase {
     private let referenceDate = Date(timeIntervalSince1970: 70_000)
 
     private func makeTempDir(prefix: String = "DiskShelfFTPCross") throws -> URL {
@@ -598,25 +598,19 @@ final class FTPCrossVolumeTests: XCTestCase {
             fingerprint: ActionFingerprint(entryType: .folder, logicalSize: 0, modifiedAt: referenceDate, name: "Projects")
         ))
 
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: action.id,
-                store: store,
-                availabilityChecker: checker,
-                backendFactory: factory
-            )
-            XCTFail("Expected FTP overlap rejection")
-        } catch let error as DiskShelfError {
-            guard case .invalidInput(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("overlaps the source tree"), message)
-        }
+        let result = try await ScheduledActionExecutor.execute(
+            actionID: action.id,
+            store: store,
+            availabilityChecker: checker,
+            backendFactory: factory
+        )
+        XCTAssertEqual(result.action.status, .failed)
+        XCTAssertTrue(result.action.errorMessage?.contains("overlaps the source tree") == true, result.action.errorMessage ?? "")
         XCTAssertTrue(fakeSource.hasNode("Projects/a.txt"))
         XCTAssertTrue(fakeSource.calls.isEmpty)
         XCTAssertTrue(fakeDest.calls.isEmpty)
         let status = try await store.scheduledAction(id: action.id)?.status
-        XCTAssertEqual(status, .pending)
+        XCTAssertEqual(status, .failed)
     }
 }
 

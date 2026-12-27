@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class VolumeAvailabilityCheckerTests: XCTestCase {
+final class VolumeAvailabilityCheckerTests: IsolatedTestCase {
     private func makeTempDir(prefix: String = "DiskShelfAvailability") throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -214,7 +214,7 @@ final class VolumeAvailabilityCheckerTests: XCTestCase {
     }
 }
 
-final class ScheduledActionEvaluatorTests: XCTestCase {
+final class ScheduledActionEvaluatorTests: IsolatedTestCase {
     private let modified = Date(timeIntervalSince1970: 5000)
 
     private func action(status: ScheduledActionStatus, errorMessage: String? = nil) -> ScheduledAction {
@@ -283,15 +283,15 @@ final class ScheduledActionEvaluatorTests: XCTestCase {
         XCTAssertFalse(evaluation.isMissingSource)
     }
 
-    func testOfflineVolumeIsNotAConflict() {
+    func testOfflineVolumePreservesExistingConflictState() {
         let evaluation = ScheduledActionEvaluator.evaluate(
             action: action(status: .conflict, errorMessage: "Conflict: Modified time changed"),
             availability: .offline(reason: "not mounted"),
             live: nil,
             volumeKind: .removable
         )
-        XCTAssertEqual(evaluation.action.status, .pending)
-        XCTAssertNil(evaluation.action.errorMessage)
+        XCTAssertEqual(evaluation.action.status, .conflict)
+        XCTAssertEqual(evaluation.action.errorMessage, "Conflict: Modified time changed")
         XCTAssertFalse(evaluation.isMissingSource)
     }
 
@@ -312,5 +312,5 @@ private struct NoopMounting: SMBMounting {
     func mount(host: String, share: String, username: String?, password: String?, mountPoint: URL) throws -> URL {
         mountPoint
     }
-    func unmount(_ mountPoint: URL) {}
+    func unmount(_ mountPoint: URL) -> Bool { true }
 }

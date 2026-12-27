@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class FTPScannerTests: XCTestCase {
+final class FTPScannerTests: IsolatedTestCase {
     private struct FakeTransport: FTPTransport {
         let listings: [String: [FTPListEntry]]
         func list(relativePath: String) throws -> [FTPListEntry] {

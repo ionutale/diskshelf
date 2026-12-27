@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class CrossVolumeMoveTests: XCTestCase {
+final class CrossVolumeMoveTests: IsolatedTestCase {
     private func makeTempDir(prefix: String = "DiskShelfCrossVolume") throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -411,19 +411,16 @@ final class CrossVolumeMoveTests: XCTestCase {
             destinationVolume: destVolume,
             destinationPath: "A.txt"
         )
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: action.id,
-                store: store,
-                backendFactory: realFactory()
-            )
-            XCTFail("Expected same-path rejection")
-        } catch {
-            // expected
-        }
+        let result = try await ScheduledActionExecutor.execute(
+            actionID: action.id,
+            store: store,
+            backendFactory: realFactory()
+        )
+        XCTAssertEqual(result.action.status, .failed)
+        XCTAssertTrue(result.action.errorMessage?.contains("same") == true || result.action.errorMessage?.isEmpty == false)
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
         let status = try await store.scheduledAction(id: action.id)?.status
-        XCTAssertEqual(status, .pending)
+        XCTAssertEqual(status, .failed)
     }
 
     func testNestedCatalogedVolumeDestinationInsideSourceIsRejectedAtExecution() async throws {
@@ -450,24 +447,18 @@ final class CrossVolumeMoveTests: XCTestCase {
             destinationPath: "MovedProjects"
         )
 
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: action.id,
-                store: store,
-                backendFactory: realFactory()
-            )
-            XCTFail("Expected physical overlap rejection")
-        } catch let error as DiskShelfError {
-            guard case .invalidInput(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("overlaps the source tree"), message)
-        }
+        let result = try await ScheduledActionExecutor.execute(
+            actionID: action.id,
+            store: store,
+            backendFactory: realFactory()
+        )
+        XCTAssertEqual(result.action.status, .failed)
+        XCTAssertTrue(result.action.errorMessage?.contains("overlaps the source tree") == true, result.action.errorMessage ?? "")
         XCTAssertEqual(try Data(contentsOf: projects.appendingPathComponent("a.txt")), Data("original".utf8))
         XCTAssertEqual(hiddenPartialNames(in: nestedVolumeRoot), [])
         XCTAssertEqual(hiddenPartialNames(in: srcRoot), [])
         let status = try await store.scheduledAction(id: action.id)?.status
-        XCTAssertEqual(status, .pending)
+        XCTAssertEqual(status, .failed)
     }
 
     func testSymlinkedDestinationRootPhysicallyInsideSourceIsRejectedAtExecution() async throws {
@@ -497,19 +488,13 @@ final class CrossVolumeMoveTests: XCTestCase {
             destinationPath: "Moved"
         )
 
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: action.id,
-                store: store,
-                backendFactory: realFactory()
-            )
-            XCTFail("Expected physical overlap rejection through symlink")
-        } catch let error as DiskShelfError {
-            guard case .invalidInput(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("overlaps the source tree"), message)
-        }
+        let result = try await ScheduledActionExecutor.execute(
+            actionID: action.id,
+            store: store,
+            backendFactory: realFactory()
+        )
+        XCTAssertEqual(result.action.status, .failed)
+        XCTAssertTrue(result.action.errorMessage?.contains("overlaps the source tree") == true, result.action.errorMessage ?? "")
         XCTAssertTrue(FileManager.default.fileExists(atPath: projects.appendingPathComponent("a.txt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: aliasToProjects.appendingPathComponent("Moved").path))
     }
@@ -651,9 +636,10 @@ private final class FailingDeleteBackend: FileOperationBackend, @unchecked Senda
     }
 }
 
-final class CrossVolumeRulesTests: XCTestCase {
+final class CrossVolumeRulesTests: IsolatedTestCase {
     func testValidateCrossVolumeMoveEndpointsRejectsContainment() throws {
-        let base = "/tmp/diskshelf-rules-\(UUID().uuidString)"
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("diskshelf-rules-\(UUID().uuidString)", isDirectory: true).path
         // Destination physically inside source folder is rejected.
         XCTAssertThrowsError(try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
             sourceEndpoint: base + "/Source",
@@ -699,7 +685,7 @@ final class CrossVolumeRulesTests: XCTestCase {
     }
 }
 
-final class TransferEngineTests: XCTestCase {
+final class TransferEngineTests: IsolatedTestCase {
     private func makeTempDir(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

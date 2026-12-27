@@ -21,65 +21,98 @@ public enum ScheduledActionExecutor {
         availabilityChecker: VolumeAvailabilityChecker = VolumeAvailabilityChecker(),
         backendFactory: BackendFactory
     ) async throws -> ActionExecutionResult {
-        guard var action = try await store.scheduledAction(id: actionID) else {
+        guard let originalAction = try await store.scheduledAction(id: actionID) else {
             throw DiskShelfError.notFound("Scheduled action \(actionID)")
         }
-        guard action.status == .pending || action.status == .conflict else {
+        guard originalAction.status == .pending || originalAction.status == .conflict else {
             throw DiskShelfError.invalidInput("Only pending or conflict actions can be approved")
         }
-        if let notBefore = action.notBefore, date < notBefore {
+        let effectiveOverride = overrideConflict && originalAction.status == .conflict
+        if let notBefore = originalAction.notBefore, date < notBefore {
             let formatter = ISO8601DateFormatter()
             throw DiskShelfError.invalidInput("Action is not due until \(formatter.string(from: notBefore))")
         }
-        guard let sourceVolume = try await store.volume(id: action.sourceVolumeID) else {
-            throw DiskShelfError.notFound("Volume \(action.sourceVolumeID)")
-        }
-        let sourcePath = try ScheduledActionRules.validateRelativePath(action.sourceRelativePath)
 
+        // Claim atomically before any slow preflight or filesystem work. This prevents double
+        // execution, lost cancellations, and Volume deletion while execution is in flight.
+        guard var action = try await store.claimScheduledAction(
+            id: actionID,
+            at: date,
+            overrideConflict: effectiveOverride
+        ) else {
+            throw DiskShelfError.invalidInput("Action is no longer pending or was cancelled")
+        }
+
+        var sourceVolume: Volume?
         var destinationVolume: Volume?
+        var sourcePath = ""
         var destinationPath: String?
-        if action.kind == .move {
-            guard let destinationVolumeID = action.destinationVolumeID,
-                  let resolvedDestinationVolume = try await store.volume(id: destinationVolumeID) else {
-                throw DiskShelfError.notFound("Destination Volume \(action.destinationVolumeID ?? 0)")
+        var samePhysicalRoot = true
+
+        do {
+            guard let resolvedSourceVolume = try await store.volume(id: action.sourceVolumeID) else {
+                throw DiskShelfError.notFound("Volume \(action.sourceVolumeID)")
             }
-            guard let rawDestinationPath = action.destinationRelativePath else {
-                throw DiskShelfError.invalidInput("Move destination path is missing")
+            sourceVolume = resolvedSourceVolume
+            sourcePath = try ScheduledActionRules.validateRelativePath(action.sourceRelativePath)
+
+            if action.kind == .move {
+                guard let destinationVolumeID = action.destinationVolumeID,
+                      let resolvedDestinationVolume = try await store.volume(id: destinationVolumeID) else {
+                    throw DiskShelfError.notFound("Destination Volume \(action.destinationVolumeID ?? 0)")
+                }
+                guard let rawDestinationPath = action.destinationRelativePath else {
+                    throw DiskShelfError.invalidInput("Move destination path is missing")
+                }
+                if resolvedDestinationVolume.id == resolvedSourceVolume.id {
+                    destinationPath = try ScheduledActionRules.validateMove(
+                        sourceRelativePath: sourcePath,
+                        destinationRelativePath: rawDestinationPath
+                    )
+                } else {
+                    destinationPath = try ScheduledActionRules.validateRelativePath(rawDestinationPath)
+                }
+                destinationVolume = resolvedDestinationVolume
             }
-            if resolvedDestinationVolume.id == sourceVolume.id {
-                destinationPath = try ScheduledActionRules.validateMove(
+
+            if let destinationVolume,
+               destinationVolume.id != resolvedSourceVolume.id,
+               Self.isFTPKind(resolvedSourceVolume.kind),
+               Self.isFTPKind(destinationVolume.kind),
+               let destinationPath {
+                try ScheduledActionRules.validateFTPVolumeOverlap(
+                    sourceEndpoint: resolvedSourceVolume.endpoint,
                     sourceRelativePath: sourcePath,
-                    destinationRelativePath: rawDestinationPath
+                    destinationEndpoint: destinationVolume.endpoint,
+                    destinationRelativePath: destinationPath,
+                    sourceUsername: resolvedSourceVolume.username,
+                    destinationUsername: destinationVolume.username
                 )
-            } else {
-                destinationPath = try ScheduledActionRules.validateRelativePath(rawDestinationPath)
             }
-            destinationVolume = resolvedDestinationVolume
+            guard Self.supportsScheduledActions(resolvedSourceVolume.kind) else {
+                throw DiskShelfError.unsupported("Scheduled actions for \(resolvedSourceVolume.kind.displayName) Volumes are not available yet.")
+            }
+            if let destinationVolume {
+                guard Self.supportsScheduledActions(destinationVolume.kind) else {
+                    throw DiskShelfError.unsupported("Scheduled actions for \(destinationVolume.kind.displayName) Volumes are not available yet.")
+                }
+            }
+        } catch {
+            return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
 
-        if let destinationVolume,
-           destinationVolume.id != sourceVolume.id,
-           Self.isFTPKind(sourceVolume.kind),
-           Self.isFTPKind(destinationVolume.kind),
-           let destinationPath {
-            try ScheduledActionRules.validateFTPVolumeOverlap(
-                sourceEndpoint: sourceVolume.endpoint,
-                sourceRelativePath: sourcePath,
-                destinationEndpoint: destinationVolume.endpoint,
-                destinationRelativePath: destinationPath
+        guard let sourceVolume else {
+            return try await fail(
+                action: action,
+                error: DiskShelfError.notFound("Source Volume missing"),
+                affectedVolumeIDs: [],
+                store: store
             )
-        }
-        guard Self.supportsScheduledActions(sourceVolume.kind) else {
-            throw DiskShelfError.unsupported("Scheduled actions for \(sourceVolume.kind.displayName) Volumes are not available yet.")
-        }
-        if let destinationVolume {
-            guard Self.supportsScheduledActions(destinationVolume.kind) else {
-                throw DiskShelfError.unsupported("Scheduled actions for \(destinationVolume.kind.displayName) Volumes are not available yet.")
-            }
         }
 
         let sourceAvailability = availabilityChecker.check(sourceVolume)
         guard sourceAvailability == .online else {
+            _ = try? await store.restoreClaimedScheduledAction(originalAction)
             throw DiskShelfError.unavailable(
                 "Source Volume “\(sourceVolume.name)” is offline — \(sourceAvailability.offlineReason ?? "unavailable")"
             )
@@ -88,54 +121,84 @@ public enum ScheduledActionExecutor {
         if let destinationVolume, destinationVolume.id != sourceVolume.id {
             destinationAvailability = availabilityChecker.check(destinationVolume)
             guard destinationAvailability == .online else {
+                _ = try? await store.restoreClaimedScheduledAction(originalAction)
                 throw DiskShelfError.unavailable(
                     "Destination Volume “\(destinationVolume.name)” is offline — \(destinationAvailability.offlineReason ?? "unavailable")"
                 )
             }
         }
 
-        // Resolve physical roots for local/removable Move. Two cataloged Volumes pointing at the same
-        // physical root behave as a same-Volume Move; a destination inside the source tree is rejected.
-        // SMB Volumes are always distinct roots unless they are the same Volume record.
-        var samePhysicalRoot = destinationVolume == nil || destinationVolume?.id == sourceVolume.id
-        if let destinationVolume, destinationVolume.id != sourceVolume.id {
-            if Self.supportsLocalRootResolution(sourceVolume.kind),
-               Self.supportsLocalRootResolution(destinationVolume.kind) {
-                guard let sourceRoot = availabilityChecker.resolveLocalRoot(for: sourceVolume),
-                      let destinationRoot = availabilityChecker.resolveLocalRoot(for: destinationVolume) else {
-                    throw DiskShelfError.unavailable("Unable to resolve Volume physical roots.")
-                }
-                let sourcePhysicalRoot = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
-                let destinationPhysicalRoot = destinationRoot.resolvingSymlinksInPath().standardizedFileURL.path
-                samePhysicalRoot = sourcePhysicalRoot == destinationPhysicalRoot
-                if !samePhysicalRoot, action.fingerprint.entryType == .folder, let destinationPath {
-                    let sourcePhysicalPath = URL(fileURLWithPath: sourcePhysicalRoot)
-                        .appendingPathComponent(sourcePath)
-                        .resolvingSymlinksInPath()
-                        .standardizedFileURL.path
-                    let destinationPhysicalPath = URL(fileURLWithPath: destinationPhysicalRoot)
-                        .appendingPathComponent(destinationPath)
-                        .resolvingSymlinksInPath()
-                        .standardizedFileURL.path
-                    if ScheduledActionRules.endpointPathIsInside(destinationPhysicalPath, of: sourcePhysicalPath) {
-                        throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+        // Resolve physical roots where possible and reject all destination-inside-source overlaps.
+        do {
+            samePhysicalRoot = destinationVolume == nil || destinationVolume?.id == sourceVolume.id
+            if let destinationVolume, destinationVolume.id != sourceVolume.id {
+                if Self.supportsLocalRootResolution(sourceVolume.kind),
+                   Self.supportsLocalRootResolution(destinationVolume.kind) {
+                    guard let sourceRoot = availabilityChecker.resolveLocalRoot(for: sourceVolume),
+                          let destinationRoot = availabilityChecker.resolveLocalRoot(for: destinationVolume) else {
+                        _ = try? await store.restoreClaimedScheduledAction(originalAction)
+                        throw DiskShelfError.unavailable("Unable to resolve Volume physical roots.")
                     }
-                } else if samePhysicalRoot, let destinationPath {
-                    // Two cataloged Volumes can resolve to the same physical root; apply same-Volume rules.
-                    _ = try ScheduledActionRules.validateMove(
-                        sourceRelativePath: sourcePath,
-                        destinationRelativePath: destinationPath
-                    )
+                    let sourcePhysicalRoot = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
+                    let destinationPhysicalRoot = destinationRoot.resolvingSymlinksInPath().standardizedFileURL.path
+                    samePhysicalRoot = sourcePhysicalRoot == destinationPhysicalRoot
+                    if samePhysicalRoot, let destinationPath {
+                        _ = try ScheduledActionRules.validateMove(
+                            sourceRelativePath: sourcePath,
+                            destinationRelativePath: destinationPath
+                        )
+                    } else if let destinationPath {
+                        let sourcePhysicalPath = ScheduledActionRules.canonicalizedPath(
+                            URL(fileURLWithPath: sourcePhysicalRoot).appendingPathComponent(sourcePath).path
+                        )
+                        let destinationPhysicalPath = ScheduledActionRules.canonicalizedPath(
+                            URL(fileURLWithPath: destinationPhysicalRoot).appendingPathComponent(destinationPath).path
+                        )
+                        if ScheduledActionRules.endpointPathIsInside(destinationPhysicalPath, of: sourcePhysicalPath) {
+                            throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+                        }
+                    }
+                } else if Self.isFTPKind(sourceVolume.kind), Self.isFTPKind(destinationVolume.kind) {
+                    samePhysicalRoot = false
+                    if let destinationPath {
+                        try ScheduledActionRules.validateFTPVolumeOverlap(
+                            sourceEndpoint: sourceVolume.endpoint,
+                            sourceRelativePath: sourcePath,
+                            destinationEndpoint: destinationVolume.endpoint,
+                            destinationRelativePath: destinationPath,
+                            sourceUsername: sourceVolume.username,
+                            destinationUsername: destinationVolume.username
+                        )
+                    }
+                } else if sourceVolume.kind == .smb, destinationVolume.kind == .smb {
+                    samePhysicalRoot = Self.smbShareIdentity(sourceVolume) != nil
+                        && Self.smbShareIdentity(sourceVolume) == Self.smbShareIdentity(destinationVolume)
+                    if samePhysicalRoot, let destinationPath {
+                        _ = try ScheduledActionRules.validateMove(
+                            sourceRelativePath: sourcePath,
+                            destinationRelativePath: destinationPath
+                        )
+                    } else {
+                        samePhysicalRoot = false
+                    }
+                } else {
+                    samePhysicalRoot = false
                 }
-            } else {
-                samePhysicalRoot = false
             }
+        } catch let error as DiskShelfError where error == .unavailable("Unable to resolve Volume physical roots.") {
+            throw error
+        } catch {
+            return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
 
         let sourceBackend: any FileOperationBackend
         do {
             sourceBackend = try backendFactory(sourceVolume)
         } catch {
+            if Self.isUnavailable(error) {
+                _ = try? await store.restoreClaimedScheduledAction(originalAction)
+                throw error
+            }
             return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
         defer { sourceBackend.close() }
@@ -148,6 +211,10 @@ public enum ScheduledActionExecutor {
                 ownedDestinationBackend = created
                 destinationBackend = created
             } catch {
+                if Self.isUnavailable(error) {
+                    _ = try? await store.restoreClaimedScheduledAction(originalAction)
+                    throw error
+                }
                 return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
             }
         } else {
@@ -179,21 +246,37 @@ public enum ScheduledActionExecutor {
             volumeKind: sourceVolume.kind,
             destinationAvailability: action.kind == .move ? destinationAvailability : nil,
             destinationParentLive: destinationParentLive,
-            overrideConflict: overrideConflict
+            overrideConflict: effectiveOverride
         )
         if evaluation.action.status == .conflict {
-            try await store.updateScheduledAction(evaluation.action)
-            return ActionExecutionResult(action: evaluation.action, affectedVolumeIDs: [])
+            var conflict = evaluation.action
+            conflict.status = .conflict
+            conflict.approvedAt = originalAction.approvedAt
+            conflict.startedAt = nil
+            conflict.completedAt = nil
+            conflict.didOverrideConflict = originalAction.didOverrideConflict
+            try await store.updateScheduledAction(conflict)
+            return ActionExecutionResult(action: conflict, affectedVolumeIDs: [])
         }
 
         action = evaluation.action
+        action.status = .running
         action.approvedAt = date
         action.startedAt = date
-        action.status = .running
         action.errorMessage = nil
         action.resultMessage = nil
         action.completedAt = nil
-        try await store.updateScheduledAction(action)
+        action.didOverrideConflict = effectiveOverride
+
+        // For a normal run the reference is the approved Snapshot fingerprint. For an explicit
+        // conflict override, compare against the live metadata accepted at approval time so
+        // changes made while copying or before deletion still abort safely.
+        let referenceFingerprint: ActionFingerprint
+        if effectiveOverride, let liveSource {
+            referenceFingerprint = ActionFingerprint(metadata: liveSource)
+        } else {
+            referenceFingerprint = originalAction.fingerprint
+        }
 
         switch action.kind {
         case .delete:
@@ -256,6 +339,30 @@ public enum ScheduledActionExecutor {
                 return try await fail(action: action, error: error, affectedVolumeIDs: affectedVolumes, store: store)
             }
 
+            // The source may have changed while copying. Abort and clean the temp tree if it no longer
+            // matches the approved fingerprint so a cross-Volume move never deletes newer data.
+            do {
+                let currentSource = try sourceBackend.metadata(at: sourcePath)
+                let recheck = ActionFingerprintVerifier.verify(
+                    recorded: referenceFingerprint,
+                    live: currentSource,
+                    volumeKind: sourceVolume.kind
+                )
+                guard recheck.isMatch else {
+                    throw DiskShelfError.fileOperation(
+                        recheck.isMissing
+                            ? "Source disappeared during copy; destination copy discarded."
+                            : "Source changed during copy; destination copy discarded: \(recheck.reasons.joined(separator: "; "))"
+                    )
+                }
+            } catch {
+                let cleaned = TransferEngine.cleanupPartial(destination: destinationBackend, at: tempPath)
+                if cleaned {
+                    action.workingTempPath = nil
+                }
+                return try await fail(action: action, error: error, affectedVolumeIDs: affectedVolumes, store: store)
+            }
+
             let resolved: String
             do {
                 resolved = try ScheduledActionRules.uniqueDestinationPath(for: destinationPath) { candidate in
@@ -275,6 +382,25 @@ public enum ScheduledActionExecutor {
 
             action.resolvedDestinationPath = resolved
             action.workingTempPath = nil
+            // Persist final destination before deleting source so crash recovery reports it.
+            try await store.updateScheduledAction(action)
+
+            // Re-verify immediately before deleting the source (after the persistence await).
+            do {
+                let currentSource = try sourceBackend.metadata(at: sourcePath)
+                let recheck = ActionFingerprintVerifier.verify(
+                    recorded: referenceFingerprint,
+                    live: currentSource,
+                    volumeKind: sourceVolume.kind
+                )
+                guard recheck.isMatch else {
+                    throw DiskShelfError.fileOperation(
+                        "Destination copied to /\(resolved), but the source changed before deletion; source was not deleted."
+                    )
+                }
+            } catch {
+                return try await fail(action: action, error: error, affectedVolumeIDs: affectedVolumes, store: store)
+            }
 
             do {
                 try sourceBackend.delete(at: sourcePath)
@@ -294,12 +420,23 @@ public enum ScheduledActionExecutor {
         }
     }
 
+    private static func isUnavailable(_ error: Error) -> Bool {
+        guard let dsError = error as? DiskShelfError else { return false }
+        if case .unavailable = dsError { return true }
+        return false
+    }
+
     private static func supportsScheduledActions(_ kind: VolumeKind) -> Bool {
         kind == .folder || kind == .removable || kind == .smb || kind == .ftp || kind == .ftps
     }
 
     private static func isFTPKind(_ kind: VolumeKind) -> Bool {
         kind == .ftp || kind == .ftps
+    }
+
+    private static func smbShareIdentity(_ volume: Volume) -> String? {
+        guard let target = SMBTarget.parseEndpoint(volume.endpoint) else { return nil }
+        return "\(target.host.lowercased())/\(target.share.lowercased())"
     }
 
     private static func supportsLocalRootResolution(_ kind: VolumeKind) -> Bool {

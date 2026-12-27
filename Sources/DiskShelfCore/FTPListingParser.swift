@@ -32,52 +32,116 @@ public struct FTPListEntry: Equatable, Sendable, Hashable {
 }
 
 public enum FTPListingParser {
+    /// Tolerant parser kept for compatibility; use parseStrict for operational listings.
     public static func parse(_ text: String, now: Date = Date()) -> [FTPListEntry] {
         var entries: [FTPListEntry] = []
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             guard !line.isEmpty else { continue }
-            let lower = line.lowercased()
-            if lower.hasPrefix("total ") { continue }
-            if lower.hasPrefix("modify=") || (line.contains(";") && line.split(separator: " ", maxSplits: 1).first?.contains("=") == true) {
-                if let entry = parseMLSD(line) {
-                    if entry.name != "." && entry.name != ".." { entries.append(entry) }
-                }
-            } else if let entry = parseUnix(line, now: now) ?? parseDOS(line) {
-                if entry.name != "." && entry.name != ".." { entries.append(entry) }
-            }
+            if line.lowercased().hasPrefix("total ") { continue }
+            guard let entry = parseLine(line, now: now, allowControlEntries: true),
+                  isValidEntryName(entry.name) else { continue }
+            entries.append(entry)
         }
         return entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private static func parseMLSD(_ line: String) -> FTPListEntry? {
-        guard let spaceIndex = line.firstIndex(of: " ") else { return nil }
-        let factsText = String(line[..<spaceIndex])
-        var name = String(line[line.index(after: spaceIndex)...])
-        guard !name.isEmpty else { return nil }
+    /// Parses an FTP listing and throws if any non-header line is malformed or contains an unsafe name.
+    public static func parseStrict(_ text: String, now: Date = Date()) throws -> [FTPListEntry] {
+        var entries: [FTPListEntry] = []
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            guard !line.isEmpty else { continue }
+            if line.lowercased().hasPrefix("total ") { continue }
+            if isMLSDControlLine(line) { continue }
+            guard let entry = parseLine(line, now: now, allowControlEntries: false) else {
+                throw DiskShelfError.ftp("Unparseable FTP listing line: \(line.prefix(120))")
+            }
+            if entry.name == "." || entry.name == ".." { continue }
+            guard isValidEntryName(entry.name) else {
+                throw DiskShelfError.ftp("Unsafe FTP entry name in listing: \(entry.name)")
+            }
+            entries.append(entry)
+        }
+        return entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    public static func isValidEntryName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != ".." else { return false }
+        for scalar in name.unicodeScalars {
+            if scalar.value == 0x2F || scalar.value < 0x20 || scalar.value == 0x7F {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Windows/SMB-like FTP servers may treat names as case-insensitive and may normalize Unicode.
+    public static func namesCollide(_ lhs: String, _ rhs: String) -> Bool {
+        let a = lhs.precomposedStringWithCanonicalMapping
+        let b = rhs.precomposedStringWithCanonicalMapping
+        return a.compare(b, options: [.caseInsensitive], range: nil, locale: Locale(identifier: "en_US_POSIX")) == .orderedSame
+    }
+
+    private static func splitMLSDLine(_ line: String) -> (facts: Substring, name: String)? {
+        guard let separator = line.range(of: "; ") else { return nil }
+        let facts = line[..<separator.lowerBound]
+        let name = String(line[separator.upperBound...])
+        guard facts.contains("="), !name.isEmpty else { return nil }
+        return (facts, name)
+    }
+
+    private static func isMLSDControlLine(_ line: String) -> Bool {
+        guard let (facts, _) = splitMLSDLine(line) else { return false }
+        for fact in facts.split(separator: ";") {
+            guard let eq = fact.firstIndex(of: "=") else { continue }
+            let key = fact[..<eq].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard key == "type" else { continue }
+            let value = fact[fact.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return value == "cdir" || value == "pdir"
+        }
+        return false
+    }
+
+    private static func parseLine(_ line: String, now: Date, allowControlEntries: Bool) -> FTPListEntry? {
+        let lower = line.lowercased()
+        if lower.hasPrefix("modify=") || (line.contains(";") && line.split(separator: " ", maxSplits: 1).first?.contains("=") == true) {
+            return parseMLSD(line, allowControlEntries: allowControlEntries)
+        }
+        return parseUnix(line, now: now) ?? parseDOS(line)
+    }
+
+    private static func parseMLSD(_ line: String, allowControlEntries: Bool) -> FTPListEntry? {
+        guard let (factsSlice, name) = splitMLSDLine(line) else { return nil }
         var facts: [String: String] = [:]
-        for fact in factsText.split(separator: ";") {
+        for fact in factsSlice.split(separator: ";") {
             guard let eq = fact.firstIndex(of: "=") else { continue }
             let key = fact[..<eq].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let value = String(fact[fact.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             facts[key] = value
         }
-        let typeValue = (facts["type"] ?? "file").lowercased()
+        let rawType = facts["type"] ?? "file"
+        let typeValue = rawType.lowercased()
+        if typeValue == "cdir" || typeValue == "pdir" {
+            return allowControlEntries ? FTPListEntry(name: name, entryType: .folder) : nil
+        }
         var entryType: EntryType = .file
         var symlinkTarget: String?
-        if typeValue == "dir" || typeValue == "cdir" || typeValue == "pdir" {
+        if typeValue == "dir" {
             entryType = .folder
         } else if typeValue.contains("slink") || typeValue.contains("link") {
             entryType = .symlink
-            if let colon = typeValue.firstIndex(of: ":") {
-                symlinkTarget = String(typeValue[typeValue.index(after: colon)...])
+            if let colon = rawType.firstIndex(of: ":") {
+                symlinkTarget = String(rawType[rawType.index(after: colon)...])
             }
         }
-        if let range = name.range(of: " -> ") {
-            if symlinkTarget == nil {
-                symlinkTarget = String(name[range.upperBound...])
+        var entryName = name
+        if entryType == .symlink, let arrow = entryName.range(of: " -> ") {
+            let target = String(entryName[arrow.upperBound...])
+            if symlinkTarget == nil || symlinkTarget?.isEmpty == true {
+                symlinkTarget = target
             }
-            name = String(name[..<range.lowerBound])
+            entryName = String(entryName[..<arrow.lowerBound])
         }
         let size = Int64(facts["size"] ?? "") ?? 0
         let modified = facts["modify"].flatMap { parseMLSDDate($0) }
@@ -88,7 +152,7 @@ public enum FTPListingParser {
         let owner = facts["unix.owner"] ?? facts["owner"]
         let group = facts["unix.group"] ?? facts["group"]
         return FTPListEntry(
-            name: name,
+            name: entryName,
             entryType: entryType,
             size: size,
             modifiedAt: modified,
@@ -154,19 +218,43 @@ public enum FTPListingParser {
         let dateParts = parts[0].split(separator: "-")
         let timeParts = parts[1].split(separator: ":")
         guard dateParts.count == 3, timeParts.count == 2 else { return nil }
-        let isDirectory = parts[2].uppercased() == "<DIR>"
-        let size = isDirectory ? 0 : (Int64(parts[2]) ?? 0)
-        let name = parts[3]
+        let marker = parts[2].uppercased()
+        var name = parts[3].trimmingCharacters(in: .whitespaces)
+        var symlinkTarget: String?
+        let entryType: EntryType
+        var size: Int64 = 0
+        if marker == "<DIR>" {
+            entryType = .folder
+        } else if marker == "<SYMLINK>" || marker == "<JUNCTION>" {
+            entryType = .symlink
+            if let bracketStart = name.lastIndex(of: "["), name.hasSuffix("]") {
+                symlinkTarget = String(name[name.index(after: bracketStart)..<name.index(before: name.endIndex)])
+                name = String(name[..<bracketStart]).trimmingCharacters(in: .whitespaces)
+            }
+        } else {
+            guard let parsedSize = Int64(parts[2]) else { return nil }
+            entryType = .file
+            size = parsedSize
+        }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "MM-dd-yy HH:mm"
-        let modified = formatter.date(from: "\(parts[0]) \(parts[1])")
+        let normalizedTime = parts[1].uppercased()
+        let stampUpper = "\(parts[0]) \(normalizedTime)"
+        var modified: Date?
+        for format in ["MM-dd-yy hh:mma", "MM-dd-yyyy hh:mma", "MM-dd-yy HH:mm", "MM-dd-yyyy HH:mm"] {
+            formatter.dateFormat = format
+            if let parsed = formatter.date(from: stampUpper) {
+                modified = parsed
+                break
+            }
+        }
         return FTPListEntry(
             name: name,
-            entryType: isDirectory ? .folder : .file,
+            entryType: entryType,
             size: size,
-            modifiedAt: modified
+            modifiedAt: modified,
+            symlinkTarget: symlinkTarget
         )
     }
 
@@ -196,6 +284,9 @@ public enum FTPListingParser {
             components.year = currentYear
             components.hour = hour
             components.minute = minute
+            if let parsed = calendar.date(from: components), parsed > now.addingTimeInterval(86_400) {
+                components.year = currentYear - 1
+            }
         } else {
             guard let year = Int(yearOrTime) else { return nil }
             components.year = year < 70 ? 2000 + year : (year < 100 ? 1900 + year : year)

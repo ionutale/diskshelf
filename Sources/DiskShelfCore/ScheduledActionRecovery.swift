@@ -46,10 +46,11 @@ public enum ScheduledActionRecovery {
             let cleanedUp = TransferEngine.cleanupPartial(destination: backend, at: tempPath)
             backend.close()
             guard cleanedUp else { continue }
-            action.workingTempPath = nil
             do {
-                try await store.updateScheduledAction(action)
-                cleaned.append(action.id)
+                if try await store.clearWorkingTempPath(id: action.id) {
+                    action.workingTempPath = nil
+                    cleaned.append(action.id)
+                }
             } catch {
                 // Retain workingTempPath in the store if persisting cleanup failed.
             }

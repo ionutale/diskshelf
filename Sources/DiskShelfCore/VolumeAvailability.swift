@@ -96,7 +96,7 @@ public struct VolumeAvailabilityChecker: Sendable {
 
 
     private func checkFTP(_ volume: Volume) -> VolumeAvailability {
-        guard let url = URL(string: volume.endpoint), let host = url.host, !host.isEmpty else {
+        guard VolumeIdentity.parseFTPEndpoint(volume.endpoint) != nil else {
             return .offline(reason: "Invalid FTP endpoint: \(volume.endpoint)")
         }
         let password: String?
@@ -127,16 +127,17 @@ public struct VolumeAvailabilityChecker: Sendable {
         guard let target = SMBTarget.parseEndpoint(volume.endpoint) else {
             return .offline(reason: "Invalid SMB endpoint: \(volume.endpoint)")
         }
-        let password: String?
-        do {
-            password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
-        } catch {
-            return .offline(reason: "Unable to read SMB credentials: \(error.localizedDescription)")
-        }
-        if let username = volume.username?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !username.isEmpty,
-           password == nil {
-            return .offline(reason: "Missing stored credentials for SMB user “\(username)”")
+        let username = SMBAccount.normalizedUsername(volume.username)
+        var password: String? = nil
+        if username != nil {
+            do {
+                password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
+            } catch {
+                return .offline(reason: "Unable to read SMB credentials: \(error.localizedDescription)")
+            }
+            if password == nil {
+                return .offline(reason: "Missing stored credentials for SMB user “\(username ?? "")”")
+            }
         }
         let mountPoint: URL
         do {
@@ -145,23 +146,21 @@ public struct VolumeAvailabilityChecker: Sendable {
         } catch {
             return .offline(reason: "Unable to prepare SMB mount point: \(error.localizedDescription)")
         }
-        try? FileManager.default.removeItem(at: mountPoint)
         let mountedURL: URL
         do {
-            mountedURL = try mounter.mount(
+            mountedURL = try mounter.mountForAvailability(
                 host: target.host,
                 share: target.share,
-                username: volume.username,
+                username: username,
                 password: password,
                 mountPoint: mountPoint
             )
         } catch {
-            try? FileManager.default.removeItem(at: mountPoint)
+            SMBMountCleanup.removeEmptyDirectory(mountPoint)
             return .offline(reason: "SMB mount failed: \(error.localizedDescription)")
         }
         defer {
-            mounter.unmount(mountedURL)
-            try? FileManager.default.removeItem(at: mountPoint)
+            SMBMountCleanup.unmountAndCleanup(mounter: mounter, mountedURL: mountedURL, mountPoint: mountPoint)
         }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: mountedURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {

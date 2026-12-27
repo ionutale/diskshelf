@@ -29,6 +29,7 @@ struct ScheduledActionsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmation: ActionConfirmationRequest?
     @State private var confirmingApproveAll = false
+    @State private var confirmingClearHistory = false
     @State private var historyFilter: HistoryFilter = .all
     @State private var now = Date()
 
@@ -47,14 +48,14 @@ struct ScheduledActionsView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        Text("Pending")
+                        Text("Open")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 16)
                             .padding(.top, 10)
                             .padding(.bottom, 4)
                         if model.activeScheduledActions.isEmpty {
-                            Text("No pending scheduled actions.")
+                            Text("No open scheduled actions.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 16)
@@ -96,11 +97,19 @@ struct ScheduledActionsView: View {
                             .controlSize(.small)
                             .frame(width: 130)
                             Button("Clear History", role: .destructive) {
-                                Task { await model.clearScheduledActionHistory() }
+                                confirmingClearHistory = true
                             }
                             .controlSize(.small)
-                            .disabled(model.finalScheduledActions.isEmpty)
-                            .help("Clear completed, failed, and cancelled actions. Pending and running actions are kept.")
+                            .disabled(model.clearableFinalScheduledActions.isEmpty || model.isApprovingScheduledAction)
+                            .help("Clear completed, failed, and cancelled actions. Pending, running, and cleanup-pending failed actions are kept.")
+                            .alert("Clear History?", isPresented: $confirmingClearHistory) {
+                                Button("Cancel", role: .cancel) {}
+                                Button("Clear History", role: .destructive) {
+                                    Task { await model.clearScheduledActionHistory() }
+                                }
+                            } message: {
+                                Text("Delete \(model.clearableFinalScheduledActions.count) finished history entries? Failed actions awaiting temporary cleanup are kept. This cannot be undone.")
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
@@ -137,11 +146,20 @@ struct ScheduledActionsView: View {
             Button("Cancel", role: .cancel) {
                 confirmation = nil
             }
-            Button(confirmationButtonTitle(for: request), role: .destructive) {
-                let action = request.action
-                let override = request.overrideConflict
-                confirmation = nil
-                Task { await model.approveScheduledAction(action, overrideConflict: override) }
+            if request.action.kind == .delete || request.overrideConflict {
+                Button(confirmationButtonTitle(for: request), role: .destructive) {
+                    let action = request.action
+                    let override = request.overrideConflict
+                    confirmation = nil
+                    Task { await model.approveScheduledAction(action, overrideConflict: override) }
+                }
+            } else {
+                Button(confirmationButtonTitle(for: request)) {
+                    let action = request.action
+                    let override = request.overrideConflict
+                    confirmation = nil
+                    Task { await model.approveScheduledAction(action, overrideConflict: override) }
+                }
             }
         } message: { request in
             Text(confirmationMessage(for: request))
@@ -161,19 +179,19 @@ struct ScheduledActionsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Scheduled Actions")
                         .font(.title2.weight(.semibold))
-                    Text("Move and Delete actions queued while a Volume is offline. Nothing runs until you approve it.")
+                    Text("Queue Move and Delete actions for later. Nothing runs until you approve it while the required Volumes are online.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if model.pendingScheduledActionCount > 0 {
-                    Text("\(model.pendingScheduledActionCount) pending")
+                    Text(openStatusSummary)
                         .font(.caption.weight(.medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                 }
-                if model.isRunningScheduledActionBatch {
+                if model.isApprovingScheduledAction {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
@@ -189,15 +207,21 @@ struct ScheduledActionsView: View {
                 }
                 .controlSize(.small)
                 .disabled(
-                    model.isRunningScheduledActionBatch
+                    model.isApprovingScheduledAction
                         || model.isCheckingScheduledActionSources
                         || model.readyPendingScheduledActions.isEmpty
                 )
                 .help("Run every ready pending action sequentially in creation order")
                 .alert("Approve All Ready?", isPresented: $confirmingApproveAll) {
                     Button("Cancel", role: .cancel) {}
-                    Button("Approve All Ready", role: .destructive) {
-                        Task { await model.approveAllReadyScheduledActions() }
+                    if model.readyPendingScheduledActions.contains(where: { $0.kind == .delete }) {
+                        Button("Approve All Ready", role: .destructive) {
+                            Task { await model.approveAllReadyScheduledActions() }
+                        }
+                    } else {
+                        Button("Approve All Ready") {
+                            Task { await model.approveAllReadyScheduledActions() }
+                        }
                     }
                 } message: {
                     Text(approveAllMessage)
@@ -208,7 +232,7 @@ struct ScheduledActionsView: View {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
-                .disabled(model.isCheckingScheduledActionSources || model.isRunningScheduledActionBatch)
+                .disabled(model.isCheckingScheduledActionSources || model.isApprovingScheduledAction)
                 .help("Check Volume availability and re-verify live sources")
             }
             if !relevantVolumes.isEmpty {
@@ -225,6 +249,15 @@ struct ScheduledActionsView: View {
             }
         }
         .padding(16)
+    }
+
+    private var openStatusSummary: String {
+        let pending = model.scheduledActions.filter { $0.status == .pending }.count
+        let conflicts = model.scheduledActions.filter { $0.status == .conflict }.count
+        if conflicts > 0 {
+            return "\(pending) pending · \(conflicts) conflict\(conflicts == 1 ? "" : "s")"
+        }
+        return "\(pending) pending"
     }
 
     private var relevantVolumes: [Volume] {
@@ -262,6 +295,24 @@ struct ScheduledActionsView: View {
         if deleteCount > 0 {
             message += " \(deleteCount) Delete action\(deleteCount == 1 ? "" : "s") will permanently delete items with no Trash and no undo."
         }
+        let details: [String] = ready.enumerated().map { index, action in
+            let sourceVolume = model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
+            let sourcePath = action.sourceRelativePath.isEmpty ? "/" : action.sourceRelativePath
+            var line = "\(index + 1). \(action.kind == .delete ? "Delete" : "Move") \(sourceVolume):/\(sourcePath)"
+            if action.kind == .move {
+                let destinationID = action.destinationVolumeID ?? action.sourceVolumeID
+                let destinationVolume = model.volume(id: destinationID)?.name ?? "Unavailable Volume"
+                let destinationPath = action.destinationRelativePath ?? ""
+                line += " → \(destinationVolume):/\(destinationPath)"
+            }
+            if let notBefore = action.notBefore {
+                line += " (not before \(formatDate(notBefore)))"
+            }
+            return line
+        }
+        if !details.isEmpty {
+            message += "\n\n" + details.joined(separator: "\n")
+        }
         return message
     }
 
@@ -290,7 +341,11 @@ struct ScheduledActionsView: View {
             let destinationPath = action.destinationRelativePath ?? ""
             if request.overrideConflict {
                 let reason = action.errorMessage ?? "Live metadata no longer matches the recorded Snapshot."
-                return "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will move “\(itemName)” as it exists now from \(sourceVolumeName) at /\(displayPath) to \(destinationVolumeName) at /\(destinationPath). An existing destination is auto-renamed, never overwritten."
+                var overrideMessage = "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will move “\(itemName)” as it exists now from \(sourceVolumeName) at /\(displayPath) to \(destinationVolumeName) at /\(destinationPath). An existing destination is auto-renamed, never overwritten. This conflict override will be recorded."
+                if let notBefore = action.notBefore {
+                    overrideMessage += " Not-before: \(formatDate(notBefore))."
+                }
+                return overrideMessage
             }
             var message = "This will move “\(itemName)” from \(sourceVolumeName) at /\(displayPath) to \(destinationVolumeName) at /\(destinationPath). The live source and destination folder are verified first; an existing destination is auto-renamed, never overwritten."
             if let notBefore = action.notBefore {
@@ -300,7 +355,11 @@ struct ScheduledActionsView: View {
         }
         if request.overrideConflict {
             let reason = action.errorMessage ?? "Live metadata no longer matches the recorded Snapshot."
-            return "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will permanently delete “\(itemName)” as it exists now on \(sourceVolumeName) at /\(displayPath). There is no Trash and this cannot be undone."
+            var overrideMessage = "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will permanently delete “\(itemName)” as it exists now on \(sourceVolumeName) at /\(displayPath). There is no Trash and this cannot be undone. This conflict override will be recorded."
+            if let notBefore = action.notBefore {
+                overrideMessage += " Not-before: \(formatDate(notBefore))."
+            }
+            return overrideMessage
         }
         var message = "This will permanently delete “\(itemName)” from \(sourceVolumeName) at /\(displayPath). There is no Trash and this cannot be undone."
         if let notBefore = action.notBefore {
@@ -401,11 +460,11 @@ private struct ScheduledActionRow: View {
                         .font(.callout.weight(.medium))
                     Text("·")
                         .foregroundStyle(.secondary)
-                    Text(action.sourceRelativePath.isEmpty ? "/" : action.sourceRelativePath)
+                    Text(action.sourceRelativePath.isEmpty ? "/" : "/" + action.sourceRelativePath)
                         .font(.callout)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(action.sourceRelativePath)
+                        .help("/" + action.sourceRelativePath)
                 }
                 if action.kind == .move, let destinationPath = action.destinationRelativePath {
                     HStack(spacing: 5) {
@@ -474,9 +533,9 @@ private struct ScheduledActionRow: View {
                     onApprove()
                 }
                 .buttonStyle(.bordered)
-                .tint(.red)
+                .tint(action.kind == .delete ? .red : .accentColor)
                 .controlSize(.small)
-                .disabled(!model.canApproveScheduledAction(action, now: now) || model.isRunningScheduledActionBatch)
+                .disabled(!model.canApproveScheduledAction(action, now: now) || model.isApprovingScheduledAction)
                 .help(approvalHelp)
             } else if action.status == .conflict
                         && !model.isScheduledActionSourceMissing(action)
@@ -487,7 +546,7 @@ private struct ScheduledActionRow: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
-                .disabled(!model.canApproveScheduledAction(action, overrideConflict: true, now: now) || model.isRunningScheduledActionBatch)
+                .disabled(!model.canApproveScheduledAction(action, overrideConflict: true, now: now) || model.isApprovingScheduledAction)
                 .help(approvalHelp)
             }
             if action.status == .pending || action.status == .conflict {
@@ -501,8 +560,8 @@ private struct ScheduledActionRow: View {
     }
 
     private var approvalHelp: String {
-        if model.isRunningScheduledActionBatch {
-            return "A batch is running; wait or cancel this pending action"
+        if model.isApprovingScheduledAction {
+            return "Another action is running; wait or cancel this pending action"
         }
         if let notBefore = action.notBefore, now < notBefore {
             return "Not due until \(formatDate(notBefore))"
@@ -568,11 +627,11 @@ private struct HistoryActionRow: View {
                         .font(.callout.weight(.medium))
                     Text("·")
                         .foregroundStyle(.secondary)
-                    Text(action.sourceRelativePath.isEmpty ? "/" : action.sourceRelativePath)
+                    Text(action.sourceRelativePath.isEmpty ? "/" : "/" + action.sourceRelativePath)
                         .font(.callout)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(action.sourceRelativePath)
+                        .help("/" + action.sourceRelativePath)
                 }
                 if action.kind == .move, let destinationPath = action.destinationRelativePath {
                     HStack(spacing: 5) {
@@ -597,6 +656,17 @@ private struct HistoryActionRow: View {
                     Text("Resolved destination: /\(resolved)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if action.didOverrideConflict {
+                    Text("Conflict override used")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                if action.status == .failed, let temp = action.workingTempPath, !temp.isEmpty {
+                    Text("Temporary copy pending cleanup: /\(temp)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                         .textSelection(.enabled)
                 }
                 Text(statusLine)

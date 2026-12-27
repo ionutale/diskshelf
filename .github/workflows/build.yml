@@ -30,6 +30,33 @@ jobs:
       - name: Run tests
         run: swift test
 
+      - name: Require release signing for tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          ALLOW_ADHOC_RELEASE: ${{ vars.ALLOW_ADHOC_RELEASE }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_SIGNING_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} == 0 )); then
+            echo "Release signing and notarization secrets are configured."
+            exit 0
+          fi
+          if [[ "${ALLOW_ADHOC_RELEASE:-}" == "true" ]]; then
+            echo "::warning title=Unsigned release explicitly allowed::Missing release secrets (${missing[*]}); ALLOW_ADHOC_RELEASE=true so this tag will produce an ad-hoc signed, unnotarized build."
+            exit 0
+          fi
+          echo "::error title=Release signing required::Missing release secrets: ${missing[*]}. Configure Developer ID signing and notarization secrets, or explicitly set the repository variable ALLOW_ADHOC_RELEASE=true to publish an unsigned test release."
+          exit 1
+
       - name: Optional signing setup
         id: signing
         env:
@@ -68,11 +95,26 @@ jobs:
           if [[ "$VERSION" == v* ]]; then VERSION="${VERSION#v}"; fi
           ./Scripts/package-app.sh
 
+      - name: Record release signing status
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          if [[ "${MACOS_SIGNING_IDENTITY}" == "-" ]]; then
+            echo "::warning title=Ad-hoc signed release::This release was ad-hoc signed and is not notarized."
+            echo "### :warning: Ad-hoc signed release" >> "$GITHUB_STEP_SUMMARY"
+            echo "This release was built without Developer ID signing or notarization (explicitly allowed via ALLOW_ADHOC_RELEASE=true)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
+
       - name: Upload build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DiskShelf-${{ github.sha }}
-          path: dist/*
+          path: |
+            dist/DiskShelf-*.zip
+            dist/DiskShelf-*.dmg
+            dist/SHA256SUMS.txt
 
       - name: Clean up signing keychain
         if: always() && steps.signing.outputs.keychain != ''
@@ -95,10 +137,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/DiskShelf-*.zip dist/DiskShelf-*.dmg dist/SHA256SUMS.txt)
+          if (( ${#assets[@]} == 0 )); then
+            echo "::error title=No release assets::Expected dist/DiskShelf-*.zip, dist/DiskShelf-*.dmg, and SHA256SUMS.txt." >&2
+            exit 1
+          fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "DiskShelf $GITHUB_REF_NAME" \
               --generate-notes

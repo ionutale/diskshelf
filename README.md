@@ -40,7 +40,7 @@ search, compare, tag, and export everything later without the source connected.
 ## Requirements
 
 - macOS 14 or later
-- Xcode 16+ / Swift 6 (built with Xcode 27.3 on macOS 27.3)
+- Xcode 16 or later with the Swift 6 toolchain (CI builds on the `macos-26` runner)
 
 ## Build & run
 
@@ -56,7 +56,11 @@ Build a Release app bundle and DMG:
 ./Scripts/package-app.sh
 ```
 
-Artifacts are written to `dist/`.
+Artifacts are written to `dist/`. The script ad-hoc signs by default for local testing;
+set `MACOS_SIGNING_IDENTITY` (plus `APPLE_ID`, `APPLE_TEAM_ID`, and
+`APPLE_APP_SPECIFIC_PASSWORD`) to sign with a Developer ID and notarize. Release tags in
+CI require those signing/notarization secrets unless the repository variable
+`ALLOW_ADHOC_RELEASE=true` explicitly opts into an unsigned test release.
 
 ## Library storage
 

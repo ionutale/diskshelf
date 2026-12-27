@@ -1,7 +1,28 @@
 import Foundation
 
 public enum LibraryPaths {
+    private static let overrideLock = NSLock()
+    nonisolated(unsafe) private static var applicationSupportOverride: URL?
+    nonisolated(unsafe) private static var temporaryOverride: URL?
+
+    /// Test-only hooks so unit tests never touch the user's real Application Support or temp folders.
+    public static func setApplicationSupportDirectoryOverride(_ url: URL?) {
+        overrideLock.lock()
+        applicationSupportOverride = url
+        overrideLock.unlock()
+    }
+
+    public static func setTemporaryDirectoryOverride(_ url: URL?) {
+        overrideLock.lock()
+        temporaryOverride = url
+        overrideLock.unlock()
+    }
+
     public static func applicationSupportDirectory() -> URL {
+        overrideLock.lock()
+        let override = applicationSupportOverride
+        overrideLock.unlock()
+        if let override { return override }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
         return base.appendingPathComponent("DiskShelf", isDirectory: true)
@@ -24,7 +45,10 @@ public enum LibraryPaths {
     }
 
     public static func tempDirectory() -> URL {
-        let base = FileManager.default.temporaryDirectory
+        overrideLock.lock()
+        let override = temporaryOverride
+        overrideLock.unlock()
+        let base = override ?? FileManager.default.temporaryDirectory
         let dir = base.appendingPathComponent("DiskShelf", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir

@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class LibraryStoreTests: XCTestCase {
+final class LibraryStoreTests: IsolatedTestCase {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DiskShelfTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

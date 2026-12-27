@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class ScheduledActionBatchTests: XCTestCase {
+final class ScheduledActionBatchTests: IsolatedTestCase {
     private let fixedDate = Date(timeIntervalSince1970: 2_000_000)
 
     private func makeTempDir() throws -> URL {

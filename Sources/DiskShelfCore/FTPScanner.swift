@@ -64,13 +64,20 @@ public enum FTPScanner {
             } catch DiskShelfError.cancelled {
                 throw DiskShelfError.cancelled
             } catch {
-                errors.append(ScanError(relativePath: directory.relativePath.isEmpty ? "." : directory.relativePath, message: error.localizedDescription))
+                if directory.relativePath.isEmpty {
+                    throw error
+                }
+                errors.append(ScanError(relativePath: directory.relativePath, message: error.localizedDescription))
                 continue
             }
             var childDirectories: [(relativePath: String, depth: Int)] = []
             for item in listing {
                 try checkCancelled()
-                if item.name == "." || item.name == ".." || item.name.isEmpty { continue }
+                if item.name == "." || item.name == ".." { continue }
+                guard FTPListingParser.isValidEntryName(item.name) else {
+                    errors.append(ScanError(relativePath: directory.relativePath.isEmpty ? item.name : directory.relativePath + "/" + item.name, message: "Invalid remote entry name"))
+                    continue
+                }
                 let relativePath = directory.relativePath.isEmpty ? item.name : directory.relativePath + "/" + item.name
                 if isExcluded(name: item.name, relativePath: relativePath, patterns: options.exclusions) { continue }
                 let typeInfo = classifier.classify(

@@ -7,6 +7,7 @@ public enum DiskShelfError: Error, LocalizedError, Sendable, Equatable {
     case unsupported(String)
     case keychain(String)
     case ftp(String)
+    case ftpNotFound(String)
     case smb(String)
     case scan(String)
     case export(String)
@@ -21,6 +22,7 @@ public enum DiskShelfError: Error, LocalizedError, Sendable, Equatable {
         case .unsupported(let detail): return "Unsupported: \(detail)"
         case .keychain(let detail): return "Keychain error: \(detail)"
         case .ftp(let detail): return "FTP error: \(detail)"
+        case .ftpNotFound(let detail): return "FTP not found: \(detail)"
         case .smb(let detail): return "SMB error: \(detail)"
         case .scan(let detail): return "Scan error: \(detail)"
         case .export(let detail): return "Export error: \(detail)"

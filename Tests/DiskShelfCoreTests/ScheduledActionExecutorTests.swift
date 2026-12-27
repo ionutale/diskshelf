@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class ScheduledActionExecutorTests: XCTestCase {
+final class ScheduledActionExecutorTests: IsolatedTestCase {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DiskShelfActions-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -97,8 +97,11 @@ final class ScheduledActionExecutorTests: XCTestCase {
                 backendFactory: localFactory()
             )
             XCTFail("Expected completed action to be rejected")
-        } catch {
-            // expected
+        } catch let error as DiskShelfError {
+            guard case .invalidInput(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("Only pending or conflict"), message)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
     }
@@ -433,8 +436,11 @@ final class ScheduledActionExecutorTests: XCTestCase {
                 backendFactory: localFactory()
             )
             XCTFail("Expected early approval to be rejected")
-        } catch {
-            // expected
+        } catch let error as DiskShelfError {
+            guard case .invalidInput(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("not due until"), message)
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
         let stillPending = try await store.scheduledAction(id: action.id)
@@ -462,8 +468,11 @@ final class ScheduledActionExecutorTests: XCTestCase {
                 backendFactory: localFactory()
             )
             XCTFail("Expected not found")
-        } catch {
-            // expected
+        } catch let error as DiskShelfError {
+            guard case .notFound(let detail) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(detail.contains("404"), detail)
         }
     }
 
@@ -537,7 +546,7 @@ private final class FailingDeleteBackend: FileOperationBackend, @unchecked Senda
     func close() {}
 }
 
-final class ActionFingerprintVerifierTests: XCTestCase {
+final class ActionFingerprintVerifierTests: IsolatedTestCase {
     private let modified = Date(timeIntervalSince1970: 10_000)
 
     private func recorded(
@@ -718,7 +727,7 @@ final class ActionFingerprintVerifierTests: XCTestCase {
     }
 }
 
-final class ScheduledActionRulesTests: XCTestCase {
+final class ScheduledActionRulesTests: IsolatedTestCase {
     func testValidateRelativePath() throws {
         XCTAssertEqual(try ScheduledActionRules.validateRelativePath("folder/file.txt"), "folder/file.txt")
         XCTAssertEqual(try ScheduledActionRules.validateRelativePath("", allowRoot: true), "")

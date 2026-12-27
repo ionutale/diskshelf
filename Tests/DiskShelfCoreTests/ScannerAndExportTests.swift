@@ -1,7 +1,7 @@
 import XCTest
 @testable import DiskShelfCore
 
-final class ScannerAndExportTests: XCTestCase {
+final class ScannerAndExportTests: IsolatedTestCase {
     private func makeFixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("DiskShelfFixture-\(UUID().uuidString)", isDirectory: true)
         let fm = FileManager.default

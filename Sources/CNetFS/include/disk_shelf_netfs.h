@@ -10,7 +10,7 @@ extern "C" {
 
 #include <stddef.h>
 
-int ds_netfs_mount(CFURLRef url, CFURLRef mountpath, CFStringRef user, CFStringRef passwd, char *out_path, size_t out_size);
+int ds_netfs_mount(CFURLRef url, CFURLRef mountpath, CFStringRef user, CFStringRef passwd, int isGuest, int readOnly, char *out_path, size_t out_size);
 
 #ifdef __cplusplus
 }

@@ -2,7 +2,7 @@ import XCTest
 import CryptoKit
 @testable import DiskShelfCore
 
-final class ServicesTests: XCTestCase {
+final class ServicesTests: IsolatedTestCase {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DiskShelfServices-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -249,15 +249,18 @@ final class ServicesTests: XCTestCase {
 
         let smb = try SMBTarget(host: "NAS", share: "/Media Library/")
         XCTAssertEqual(smb.identityKey, "smb:nas/media library")
-        XCTAssertEqual(smb.endpoint, "smb://NAS/Media Library")
-        XCTAssertEqual(smb.url.scheme, "smb")
-        XCTAssertEqual(smb.url.host, "NAS")
+        XCTAssertEqual(smb.endpoint, "smb://NAS/Media%20Library")
+        let smbURL = try smb.makeURL()
+        XCTAssertEqual(smbURL.scheme, "smb")
+        XCTAssertEqual(smbURL.host, "NAS")
+        XCTAssertEqual(SMBTarget.parseEndpoint(smb.endpoint)?.share, "Media Library")
         XCTAssertThrowsError(try SMBTarget(host: "", share: "x"))
         XCTAssertThrowsError(try SMBTarget(host: "host", share: " "))
 
-        let localIdentity = VolumeIdentity.localIdentity(for: URL(fileURLWithPath: "/Users/ionutale/developer-playground/diskshelf"))
+        let fixturePath = FileManager.default.temporaryDirectory.appendingPathComponent("DiskShelfIdentityFixture")
+        let localIdentity = VolumeIdentity.localIdentity(for: fixturePath)
         XCTAssertTrue(localIdentity.hasPrefix("local:"))
-        let localInfo = VolumeIdentity.localIdentity(for: URL(fileURLWithPath: "/Users/ionutale/developer-playground/diskshelf"))
+        let localInfo = VolumeIdentity.localIdentity(for: fixturePath)
         XCTAssertEqual(localIdentity, localInfo)
 
         let credentials = InMemoryCredentialStore()

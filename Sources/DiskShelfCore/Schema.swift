@@ -1,7 +1,7 @@
 import Foundation
 
 public enum Schema {
-    public static let currentVersion: Int32 = 2
+    public static let currentVersion: Int32 = 3
 
     public static let createTablesSQL = """
     CREATE TABLE IF NOT EXISTS volumes (
@@ -149,6 +149,13 @@ public enum Schema {
             try db.transaction {
                 try db.execute(createScheduledActionsSQL)
                 try db.setUserVersion(2)
+            }
+        }
+        let versionAfterV2 = try db.userVersion()
+        if versionAfterV2 < 3 {
+            try db.transaction {
+                try db.execute("ALTER TABLE scheduled_actions ADD COLUMN override_conflict INTEGER NOT NULL DEFAULT 0;")
+                try db.setUserVersion(3)
             }
         }
     }

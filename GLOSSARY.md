@@ -65,7 +65,7 @@ An optional date/time on a Scheduled Action; approval is unavailable before it b
 _Avoid_: timer, cron, run-at
 
 **Action Conflict**:
-A state where the live source no longer matches the recorded Snapshot fingerprint (or is missing), requiring an explicit override and confirmation before execution.
+A state where the live source no longer matches the recorded Snapshot fingerprint, requiring an explicit **Run Anyway** override and confirmation before execution. A missing source or missing destination folder is a non-overridable conflict that can only be cancelled or fixed.
 _Avoid_: stale error, validation warning
 
 **Volume Availability**:

@@ -19,17 +19,26 @@ public enum VolumeScanService {
             guard let target = SMBTarget.parseEndpoint(volume.endpoint) else {
                 throw DiskShelfError.smb("Invalid SMB endpoint: \(volume.endpoint)")
             }
-            let password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
-            let mountPoint = try LibraryPaths.mountsDirectory().appendingPathComponent(volume.uuid, isDirectory: true)
-            try? FileManager.default.removeItem(at: mountPoint)
+            let username = SMBAccount.normalizedUsername(volume.username)
+            let password: String?
+            if let username {
+                guard let stored = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume)) else {
+                    throw DiskShelfError.smb("Missing stored credentials for SMB user “\(username)”")
+                }
+                password = stored
+            } else {
+                password = nil
+            }
+            let mountPoint = try LibraryPaths.mountsDirectory()
+                .appendingPathComponent("scan-\(volume.uuid)-\(UUID().uuidString.lowercased())", isDirectory: true)
             let mountedURL = try mounter.mount(
                 host: target.host,
                 share: target.share,
-                username: volume.username,
+                username: username,
                 password: password,
                 mountPoint: mountPoint
             )
-            defer { mounter.unmount(mountedURL) }
+            defer { SMBMountCleanup.unmountAndCleanup(mounter: mounter, mountedURL: mountedURL, mountPoint: mountPoint) }
             let result = try LocalScanner.scan(rootURL: mountedURL, options: scanOptions, progress: progress, isCancelled: isCancelled)
             return ScanResult(
                 entries: result.entries,

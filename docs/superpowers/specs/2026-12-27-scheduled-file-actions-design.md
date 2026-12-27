@@ -64,12 +64,16 @@ approve it explicitly before any filesystem change happens.
 
 1. **Unified operation backend + persistent queue (chosen).**
    Add a `scheduled_actions` SQLite table and a small `FileOperationBackend` abstraction:
-   a mounted-filesystem backend for local/removable/SMB (opened through
-   `VolumeScanService`-style mounting) and a libcurl FTP/FTPS backend. One `ActionRunner`
-   owns fingerprint verification, auto-renaming, sequential execution, cross-Volume
-   copy→verify→delete, status transitions, and affected-Volume reporting. UI views drive
-   it through `AppModel`. One safety path for every protocol; core logic testable without
-   the UI.
+   `MountedFileBackend` for local/removable/SMB and `FTPFileBackend` (with `FTPClient`
+   over libcurl) for FTP/FTPS. `ScheduledActionExecutor` owns fingerprint verification,
+   auto-renaming, status transitions, and affected-Volume reporting; `TransferEngine`
+   implements cross-Volume copy→verify→delete, `ScheduledActionRules` and
+   `ActionFingerprintVerifier` implement validation and verification,
+   `ScheduledActionBatchExecutor` runs actions sequentially, `ScheduledActionRecovery`
+   handles interrupted/partial cleanup, `VolumeAvailabilityChecker` checks online state,
+   and `VolumeBackendFactory` opens backend sessions (mounting SMB via `SMBMounter` /
+   NetFS). UI views drive it through `AppModel`. One safety path for every protocol;
+   core logic testable without the UI.
 2. **Per-source branches in AppModel (rejected).**
    Less up-front structure, but duplicates verification, progress, conflict, and
    cross-Volume logic across source kinds and becomes hard to test and reason about.
@@ -98,6 +102,8 @@ Fields:
 - `status`: `pending`, `conflict`, `running`, `completed`, `failed`, `cancelled`
 - `approved_at`, `started_at`, `completed_at`
 - `resolved_destination_path` (actual path after auto-rename)
+- `working_temp_path` (cross-Volume temporary copy awaiting commit/cleanup)
+- `override_conflict` (records that an explicit **Run Anyway** override was used)
 - `error_message`, `result_message`
 
 Rules:
@@ -144,7 +150,7 @@ Rules:
 ### Execution order
 
 - Approving one action executes it immediately in the background.
-- **Approve All Ready** executes eligible actions sequentially in creation order; each
+- **Approve All Ready** (`ScheduledActionBatchExecutor`) executes eligible actions sequentially in creation order; each
   action is verified and marked `running` only when its turn starts (there is no
   persisted "approved but not started" state).
 - Overlapping actions are allowed; later actions verify the live source after earlier
@@ -168,7 +174,8 @@ a `running` action cannot be deleted until execution finishes/fails.
 
 ## Storage
 
-Add schema migration version 2 (`PRAGMA user_version`), creating:
+Schema migrations use `PRAGMA user_version`. Version 2 creates `scheduled_actions`;
+version 3 adds `override_conflict`. Current schema version is 3.
 
 ```sql
 CREATE TABLE scheduled_actions (
@@ -186,6 +193,7 @@ CREATE TABLE scheduled_actions (
     fingerprint_modified_at REAL,
     fingerprint_file_id INTEGER,
     fingerprint_symlink_target TEXT,
+    fingerprint_name TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     not_before REAL,
     status TEXT NOT NULL DEFAULT 'pending',
@@ -195,13 +203,15 @@ CREATE TABLE scheduled_actions (
     resolved_destination_path TEXT,
     working_temp_path TEXT,
     error_message TEXT,
-    result_message TEXT
+    result_message TEXT,
+    override_conflict INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_scheduled_actions_status ON scheduled_actions(status, created_at, id);
 CREATE INDEX idx_scheduled_actions_source ON scheduled_actions(source_volume_id);
 ```
 
-LibraryStore gains CRUD/status methods; migrations from v1 are tested on a v1 fixture.
+`LibraryStore` gains CRUD/conditional status-transition methods; migrations from frozen
+v1/v2 fixtures are tested to the current version.
 
 ## Online detection
 
@@ -235,7 +245,8 @@ Backend primitives: `stat`, `list`, `ensureDirectory`, `rename`, `deleteFile`,
 
 ### Action execution
 
-`ActionRunner` (core service, async, injectable backends for tests):
+`ScheduledActionExecutor` (core service, async, injectable backends for tests; uses
+`TransferEngine`, `ScheduledActionRules`, and `ActionFingerprintVerifier`):
 
 1. Load action, re-verify Not-before, availability, and fingerprint (unless override).
 2. Open sessions for required Volumes.
@@ -279,8 +290,9 @@ separately; action results remain recorded.
   - **Schedule Delete…**
 - **Schedule Move sheet**: source summary; Destination Volume picker (defaults to source
   Volume); destination folder picker (folder list from destination's latest Snapshot,
-  plus editable relative path); destination filename (defaults to source name);
-  optional **Not before** toggle + date/time picker; validation messages; Create button.
+  plus editable relative path); destination filename (defaults to a valid non-conflicting
+  name based on the source name, e.g. `report 2.pdf`); optional **Not before** toggle +
+  date/time picker; validation messages; Create button.
 - **Schedule Delete sheet**: source summary (Volume, path, type, size, Snapshot);
   permanent-delete warning; optional **Not before** toggle + date/time picker; Create
   button. Explicit red destructive styling.
@@ -337,7 +349,8 @@ only to metadata mismatches where the live source still exists.
 ## Testing and acceptance
 
 - Core XCTest coverage:
-  - Schema v1→v2 migration and ScheduledAction CRUD/status/history/cascade delete.
+  - Schema v1→v3 and v2→v3 migrations from frozen fixtures, plus ScheduledAction
+    CRUD/conditional transitions/status/history/cascade delete.
   - Validation (paths, destination-inside-source, same source/dest).
   - Not-before gating; status transitions; Approve All Ready creation order; overlapping
     sequential behavior.
@@ -348,8 +361,8 @@ only to metadata mismatches where the live source still exists.
   - Cross-Volume Move local→local with copy→verify→delete, destination auto-rename,
     failure cleanup/rollback of destination, source untouched on copy failure.
   - Backend tests for mounted filesystem and mocked/FTP-listing/command parsing;
-    availability checks for local/removable (mounted-volume resolution) and FTP failure
-    states.
+    availability checks for local/removable (mounted-volume resolution), SMB lifecycle,
+    and FTP failure states.
   - Affected-Volume reporting and integration with AppModel rescan queue (enqueue once
     per affected online Volume).
 - UI smoke: schedule Move and Delete offline, set Not-before, reopen Scheduled Actions,

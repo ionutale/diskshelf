@@ -392,6 +392,21 @@ private struct SearchResultsView: View {
                             .lineLimit(1)
                     }
                 }
+                .contextMenu(forSelectionType: Int64.self) { ids in
+                    if let id = ids.first,
+                       let hit = model.searchResults.first(where: { $0.entry.id == id }),
+                       let volume = model.volume(id: hit.volumeID),
+                       model.supportsScheduledActions(volume),
+                       !hit.entry.relativePath.isEmpty,
+                       !hit.entry.isTombstone {
+                        Button("Schedule Move…") {
+                            model.presentScheduleMove(entry: hit.entry, volumeID: hit.volumeID)
+                        }
+                        Button("Schedule Delete…", role: .destructive) {
+                            model.presentScheduleDelete(entry: hit.entry, volumeID: hit.volumeID)
+                        }
+                    }
+                }
             }
         }
     }
@@ -479,5 +494,19 @@ private struct TreemapBrowserView: View {
         }
         .help(block.isAggregate ? "\(block.aggregateCount) smaller items" : (block.entry?.relativePath ?? ""))
         .accessibilityLabel(block.isAggregate ? "\(block.aggregateCount) smaller items" : (block.entry?.name ?? ""))
+        .contextMenu {
+            if let entry = block.entry,
+               let volume = model.selectedVolume,
+               model.supportsScheduledActions(volume),
+               !entry.relativePath.isEmpty,
+               !entry.isTombstone {
+                Button("Schedule Move…") {
+                    model.presentScheduleMove(entry: entry, volumeID: volume.id)
+                }
+                Button("Schedule Delete…", role: .destructive) {
+                    model.presentScheduleDelete(entry: entry, volumeID: volume.id)
+                }
+            }
+        }
     }
 }

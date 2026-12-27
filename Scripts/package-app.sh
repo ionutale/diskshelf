@@ -85,6 +85,12 @@ echo "==> Signing with identity: $SIGN_IDENTITY"
 codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "WARNING: ad-hoc signed build (not Developer ID signed, not notarized); for local testing only." >&2
+elif [[ -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+  echo "WARNING: Developer ID signed but notarization credentials are incomplete; skipping notarization." >&2
+fi
+
 if [[ "$SIGN_IDENTITY" != "-" && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
   echo "==> Notarizing app"
   NOTARIZE_ZIP="$DIST/DiskShelf-notarize.zip"

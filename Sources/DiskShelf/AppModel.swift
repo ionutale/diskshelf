@@ -75,6 +75,12 @@ enum AppSheet: Identifiable {
     }
 }
 
+private enum ScanTaskOutcome: Sendable {
+    case success(Snapshot, Volume, ScanControl)
+    case cancelled
+    case failure(String)
+}
+
 final class ScanControl: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelledFlag = false
@@ -573,7 +579,7 @@ final class AppModel: ObservableObject {
             }
         }
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let scanOutcomeTask = Task.detached(priority: .userInitiated) { [store, credentials, mounter, options, progressHandler, control, volume] () -> ScanTaskOutcome in
             do {
                 let result = try VolumeScanService.scan(
                     volume: volume,
@@ -591,13 +597,23 @@ final class AppModel: ObservableObject {
                     scannedAt: Date(),
                     durationSeconds: result.elapsed
                 )
-                await MainActor.run {
-                    self?.finishScanSuccess(snapshot: snapshot, volume: volume, control: control)
-                }
+                return .success(snapshot, volume, control)
+            } catch let error as DiskShelfError where error == .cancelled {
+                return .cancelled
             } catch {
-                await MainActor.run {
-                    self?.finishScanFailure(error: error, volume: volume, control: control)
-                }
+                return .failure(error.localizedDescription)
+            }
+        }
+        Task { @MainActor [weak self] in
+            let outcome = await scanOutcomeTask.value
+            guard let self else { return }
+            switch outcome {
+            case .success(let snapshot, let scannedVolume, let scanControl):
+                self.finishScanSuccess(snapshot: snapshot, volume: scannedVolume, control: scanControl)
+            case .cancelled:
+                self.finishScanFailure(error: DiskShelfError.cancelled, volume: volume, control: control)
+            case .failure(let message):
+                self.finishScanFailure(error: DiskShelfError.scan(message), volume: volume, control: control)
             }
         }
     }

@@ -4,10 +4,10 @@
 
 **Blocked by:** 08.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Approve All Ready executes eligible pending actions one at a time in creation order and never approves non-eligible/offline/not-due/conflicted actions.
-- [ ] Each action is re-verified immediately before running; failure of one action does not stop later approved actions.
-- [ ] Overlapping actions follow creation order and later actions re-verify against the resulting live state.
-- [ ] Cancel is shown/allowed only for pending/conflict rows; running actions show progress without a Cancel action.
-- [ ] Tests cover batch ordering, eligibility, re-verification, continue-on-failure, overlaps, and cancel restrictions.
+- [x] Approve All Ready executes eligible pending actions one at a time in creation order and never approves non-eligible/offline/not-due/conflicted actions.
+- [x] Each action is re-verified immediately before running; failure of one action does not stop later approved actions.
+- [x] Overlapping actions follow creation order and later actions re-verify against the resulting live state.
+- [x] Cancel is shown/allowed only for pending/conflict rows; running actions show progress without a Cancel action.
+- [x] Tests cover batch ordering, eligibility, re-verification, continue-on-failure, overlaps, and cancel restrictions.

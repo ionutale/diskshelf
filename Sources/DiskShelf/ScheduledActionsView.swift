@@ -10,13 +10,14 @@ private struct ActionConfirmationRequest: Identifiable {
 struct ScheduledActionsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmation: ActionConfirmationRequest?
+    @State private var confirmingApproveAll = false
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
 
-            if model.pendingScheduledActions.isEmpty {
+            if model.activeScheduledActions.isEmpty {
                 ContentUnavailableView {
                     Label("No Scheduled Actions", systemImage: "clock.arrow.circlepath")
                 } description: {
@@ -27,7 +28,7 @@ struct ScheduledActionsView: View {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     List {
                         Section("Pending") {
-                            ForEach(model.pendingScheduledActions) { action in
+                            ForEach(model.activeScheduledActions) { action in
                                 ScheduledActionRow(
                                     action: action,
                                     now: context.date,
@@ -85,13 +86,42 @@ struct ScheduledActionsView: View {
                         .padding(.vertical, 4)
                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                 }
+                if model.isRunningScheduledActionBatch {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Running…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button {
+                    confirmingApproveAll = true
+                } label: {
+                    Label("Approve All Ready", systemImage: "checkmark.circle")
+                }
+                .controlSize(.small)
+                .disabled(
+                    model.isRunningScheduledActionBatch
+                        || model.isCheckingScheduledActionSources
+                        || model.readyPendingScheduledActions.isEmpty
+                )
+                .help("Run every ready pending action sequentially in creation order")
+                .alert("Approve All Ready?", isPresented: $confirmingApproveAll) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Approve All Ready", role: .destructive) {
+                        Task { await model.approveAllReadyScheduledActions() }
+                    }
+                } message: {
+                    Text(approveAllMessage)
+                }
                 Button {
                     Task { await model.refreshScheduledActions() }
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
-                .disabled(model.isCheckingScheduledActionSources)
+                .disabled(model.isCheckingScheduledActionSources || model.isRunningScheduledActionBatch)
                 .help("Check Volume availability and re-verify live sources")
             }
             if !relevantVolumes.isEmpty {
@@ -112,12 +142,23 @@ struct ScheduledActionsView: View {
 
     private var relevantVolumes: [Volume] {
         var ids = Set<Int64>()
-        for action in model.pendingScheduledActions {
+        for action in model.activeScheduledActions {
             for id in model.requiredVolumeIDs(for: action) {
                 ids.insert(id)
             }
         }
         return model.volumes.filter { ids.contains($0.id) }
+    }
+
+    private var approveAllMessage: String {
+        let ready = model.readyPendingScheduledActions
+        let count = ready.count
+        let deleteCount = ready.filter { $0.kind == .delete }.count
+        var message = "Approve and run \(count) ready pending action\(count == 1 ? "" : "s") sequentially in creation order? Each action is re-verified immediately before it runs. Offline, not-due, or conflicted actions are skipped, and a failure does not stop later actions."
+        if deleteCount > 0 {
+            message += " \(deleteCount) Delete action\(deleteCount == 1 ? "" : "s") will permanently delete items with no Trash and no undo."
+        }
+        return message
     }
 
     private func confirmationTitle(for request: ActionConfirmationRequest) -> String {
@@ -302,7 +343,7 @@ private struct ScheduledActionRow: View {
                 }
             }
             Spacer(minLength: 8)
-            if model.isScheduledActionInFlight(action) {
+            if model.isScheduledActionInFlight(action) || action.status == .running {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.small)
@@ -331,7 +372,7 @@ private struct ScheduledActionRow: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
-                .disabled(!model.canApproveScheduledAction(action, now: now))
+                .disabled(!model.canApproveScheduledAction(action, now: now) || model.isRunningScheduledActionBatch)
                 .help(approvalHelp)
             } else if action.status == .conflict
                         && !model.isScheduledActionSourceMissing(action)
@@ -342,7 +383,7 @@ private struct ScheduledActionRow: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
-                .disabled(!model.canApproveScheduledAction(action, overrideConflict: true, now: now))
+                .disabled(!model.canApproveScheduledAction(action, overrideConflict: true, now: now) || model.isRunningScheduledActionBatch)
                 .help(approvalHelp)
             }
             if action.status == .pending || action.status == .conflict {
@@ -356,6 +397,9 @@ private struct ScheduledActionRow: View {
     }
 
     private var approvalHelp: String {
+        if model.isRunningScheduledActionBatch {
+            return "A batch is running; wait or cancel this pending action"
+        }
         if let notBefore = action.notBefore, now < notBefore {
             return "Not due until \(formatDate(notBefore))"
         }

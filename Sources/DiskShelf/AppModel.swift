@@ -145,6 +145,7 @@ final class AppModel: ObservableObject {
     @Published var missingScheduledActionDestinationIDs: Set<Int64> = []
     @Published var volumeAvailability: [Int64: VolumeAvailability] = [:]
     @Published var isCheckingScheduledActionSources: Bool = false
+    @Published var isRunningScheduledActionBatch: Bool = false
 
     private var scanQueue: [Volume] = []
     private var activeScanControl: ScanControl?
@@ -906,6 +907,14 @@ final class AppModel: ObservableObject {
         scheduledActions.filter { $0.status == .pending || $0.status == .conflict }
     }
 
+    var activeScheduledActions: [ScheduledAction] {
+        scheduledActions.filter { !$0.isFinal }
+    }
+
+    var readyPendingScheduledActions: [ScheduledAction] {
+        pendingScheduledActions.filter { $0.status == .pending && canApproveScheduledAction($0) }
+    }
+
     func supportsScheduledActions(_ volume: Volume) -> Bool {
         Self.supportsScheduledActions(volume.kind)
     }
@@ -925,9 +934,19 @@ final class AppModel: ObservableObject {
     func reloadScheduledActions() async {
         do {
             scheduledActions = try await store.scheduledActions()
-            await refreshScheduledActionChecks()
+            if !isRunningScheduledActionBatch {
+                await refreshScheduledActionChecks()
+            }
         } catch {
             report(error)
+        }
+    }
+
+    private func reloadScheduledActionsLight() async {
+        do {
+            scheduledActions = try await store.scheduledActions()
+        } catch {
+            // Polling during a batch is best-effort; a final reload runs afterwards.
         }
     }
 
@@ -943,6 +962,7 @@ final class AppModel: ObservableObject {
 
     /// Checks all required local/removable/SMB Volumes referenced by pending/conflict actions off the main thread.
     func refreshScheduledActionAvailability() async {
+        guard !isRunningScheduledActionBatch else { return }
         let volumesToCheck = relevantScheduledActionVolumes()
         guard !volumesToCheck.isEmpty else {
             await refreshScheduledActionChecks()
@@ -1321,14 +1341,18 @@ final class AppModel: ObservableObject {
     func cancelScheduledAction(_ action: ScheduledAction) async {
         do {
             _ = try await store.cancelScheduledAction(id: action.id, at: Date())
-            await reloadScheduledActions()
+            if isRunningScheduledActionBatch {
+                await reloadScheduledActionsLight()
+            } else {
+                await reloadScheduledActions()
+            }
         } catch {
             report(error)
         }
     }
 
     func approveScheduledAction(_ action: ScheduledAction, overrideConflict: Bool = false) async {
-        guard !scheduledActionInFlightIDs.contains(action.id) else { return }
+        guard !scheduledActionInFlightIDs.contains(action.id), !isRunningScheduledActionBatch else { return }
         scheduledActionInFlightIDs.insert(action.id)
         defer { scheduledActionInFlightIDs.remove(action.id) }
         let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
@@ -1356,6 +1380,50 @@ final class AppModel: ObservableObject {
         } catch {
             await reloadScheduledActions()
             report(error)
+        }
+    }
+
+    func approveAllReadyScheduledActions() async {
+        guard !isRunningScheduledActionBatch else { return }
+        isRunningScheduledActionBatch = true
+        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
+        let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
+        let store = self.store
+        let pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self else { return }
+                await self.reloadScheduledActionsLight()
+            }
+        }
+        let result = await ScheduledActionBatchExecutor.executeReady(
+            store: store,
+            availabilityChecker: checker
+        ) { volume in
+            try factory.makeBackend(for: volume)
+        }
+        pollTask.cancel()
+        isRunningScheduledActionBatch = false
+        await reloadScheduledActions()
+
+        var seen = Set<Int64>()
+        for volumeID in result.affectedVolumeIDs where seen.insert(volumeID).inserted {
+            if let volume = volume(id: volumeID) {
+                enqueueScan(volume)
+            } else if let fetched = try? await store.volume(id: volumeID) {
+                enqueueScan(fetched)
+            }
+        }
+
+        let failures = result.results.filter { $0.action.status == .failed }
+        if let firstFailure = failures.first {
+            if failures.count == 1 {
+                alertMessage = "Action failed: \(firstFailure.action.errorMessage ?? "Unknown error")"
+            } else {
+                alertMessage = "\(failures.count) scheduled actions failed. First error: \(firstFailure.action.errorMessage ?? "Unknown error")"
+            }
+        } else if result.results.isEmpty, !result.skippedActionIDs.isEmpty {
+            alertMessage = "No pending actions were ready to run. Offline, not-due, or conflicted actions were skipped."
         }
     }
 

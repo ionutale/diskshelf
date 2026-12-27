@@ -1185,19 +1185,25 @@ final class AppModel: ObservableObject {
             alertMessage = "Scheduled actions for this Volume kind are not available yet."
             return false
         }
-        guard destinationVolume.id == sourceVolume.id else {
-            alertMessage = "Cross-Volume Move is not available yet."
-            return false
-        }
         do {
             let destinationRelativePath = try ScheduledActionRules.destinationPath(
                 folder: destinationFolder,
                 filename: destinationFilename
             )
-            _ = try ScheduledActionRules.validateMove(
-                sourceRelativePath: entry.relativePath,
-                destinationRelativePath: destinationRelativePath
-            )
+            if destinationVolume.id == sourceVolume.id {
+                _ = try ScheduledActionRules.validateMove(
+                    sourceRelativePath: entry.relativePath,
+                    destinationRelativePath: destinationRelativePath
+                )
+            } else {
+                _ = try ScheduledActionRules.validateRelativePath(entry.relativePath)
+                try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
+                    sourceEndpoint: sourceVolume.endpoint,
+                    sourceRelativePath: entry.relativePath,
+                    destinationEndpoint: destinationVolume.endpoint,
+                    destinationRelativePath: destinationRelativePath
+                )
+            }
             let snapshotDate = findSnapshot(id: entry.snapshotID)?.scannedAt
             let action = ScheduledAction(
                 kind: .move,

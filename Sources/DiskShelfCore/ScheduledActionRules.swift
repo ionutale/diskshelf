@@ -108,6 +108,24 @@ public enum ScheduledActionRules {
         }
     }
 
+    /// Scheduling-time containment check for cross-Volume moves using normalized endpoints.
+    public static func validateCrossVolumeMoveEndpoints(
+        sourceEndpoint: String,
+        sourceRelativePath: String,
+        destinationEndpoint: String,
+        destinationRelativePath: String
+    ) throws {
+        let sourceFull = URL(fileURLWithPath: sourceEndpoint)
+            .appendingPathComponent(sourceRelativePath)
+            .standardizedFileURL.path
+        let destinationFull = URL(fileURLWithPath: destinationEndpoint)
+            .appendingPathComponent(destinationRelativePath)
+            .standardizedFileURL.path
+        if endpointPathIsInside(destinationFull, of: sourceFull) {
+            throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+        }
+    }
+
     public static func endpointPathIsInside(_ child: String, of parent: String) -> Bool {
         let childPath = URL(fileURLWithPath: child).standardizedFileURL.path
         let parentPath = URL(fileURLWithPath: parent).standardizedFileURL.path

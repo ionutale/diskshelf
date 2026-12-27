@@ -4,12 +4,12 @@
 
 **Blocked by:** 04.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Destination Volume picker allows choosing another local/removable Volume; both Volumes must be online to approve.
-- [ ] Cross-Volume Move copies files, folders, and symlinks to a temporary destination name, verifies byte size + SHA-256 for files and tree completeness, then finalizes and deletes source.
-- [ ] Copy/verification failure cleans partial destination data and leaves source intact.
-- [ ] Destination auto-rename still avoids overwriting; resolved destination path is recorded.
-- [ ] Moving into the same physical path or a destination physically inside the source tree (including nested cataloged Volumes) is rejected.
-- [ ] Both affected Volumes are rescanned after success/partial failure.
-- [ ] Tests cover success, failure cleanup, auto-rename, symlink handling, nested-volume rejection, and affected-volume reporting.
+- [x] Destination Volume picker allows choosing another local/removable Volume; both Volumes must be online to approve.
+- [x] Cross-Volume Move copies files, folders, and symlinks to a temporary destination name, verifies byte size + SHA-256 for files and tree completeness, then finalizes and deletes source.
+- [x] Copy/verification failure cleans partial destination data and leaves source intact.
+- [x] Destination auto-rename still avoids overwriting; resolved destination path is recorded.
+- [x] Moving into the same physical path or a destination physically inside the source tree (including nested cataloged Volumes) is rejected.
+- [x] Both affected Volumes are rescanned after success/partial failure.
+- [x] Tests cover success, failure cleanup, auto-rename, symlink handling, nested-volume rejection, and affected-volume reporting.

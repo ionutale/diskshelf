@@ -46,14 +46,24 @@ public enum ScheduledActionExecutor {
             guard let rawDestinationPath = action.destinationRelativePath else {
                 throw DiskShelfError.invalidInput("Move destination path is missing")
             }
-            destinationPath = try ScheduledActionRules.validateMove(
-                sourceRelativePath: sourcePath,
-                destinationRelativePath: rawDestinationPath
-            )
-            guard resolvedDestinationVolume.id == sourceVolume.id else {
-                throw DiskShelfError.unsupported("Cross-Volume Move is not available yet.")
+            if resolvedDestinationVolume.id == sourceVolume.id {
+                destinationPath = try ScheduledActionRules.validateMove(
+                    sourceRelativePath: sourcePath,
+                    destinationRelativePath: rawDestinationPath
+                )
+            } else {
+                destinationPath = try ScheduledActionRules.validateRelativePath(rawDestinationPath)
             }
             destinationVolume = resolvedDestinationVolume
+        }
+
+        guard Self.supportsLocalActions(sourceVolume.kind) else {
+            throw DiskShelfError.unsupported("Scheduled actions for \(sourceVolume.kind.displayName) Volumes are not available yet.")
+        }
+        if let destinationVolume {
+            guard Self.supportsLocalActions(destinationVolume.kind) else {
+                throw DiskShelfError.unsupported("Scheduled actions for \(destinationVolume.kind.displayName) Volumes are not available yet.")
+            }
         }
 
         let sourceAvailability = availabilityChecker.check(sourceVolume)
@@ -62,7 +72,7 @@ public enum ScheduledActionExecutor {
                 "Source Volume “\(sourceVolume.name)” is offline — \(sourceAvailability.offlineReason ?? "unavailable")"
             )
         }
-        var destinationAvailability: VolumeAvailability = .online
+        var destinationAvailability: VolumeAvailability = sourceAvailability
         if let destinationVolume, destinationVolume.id != sourceVolume.id {
             destinationAvailability = availabilityChecker.check(destinationVolume)
             guard destinationAvailability == .online else {
@@ -70,21 +80,66 @@ public enum ScheduledActionExecutor {
                     "Destination Volume “\(destinationVolume.name)” is offline — \(destinationAvailability.offlineReason ?? "unavailable")"
                 )
             }
-        } else if destinationVolume != nil {
-            destinationAvailability = sourceAvailability
         }
 
-        let backend: any FileOperationBackend
+        // Resolve physical roots for Move. Two cataloged Volumes pointing at the same physical
+        // root behave as a same-Volume Move; a destination inside the source tree is rejected.
+        var samePhysicalRoot = destinationVolume == nil || destinationVolume?.id == sourceVolume.id
+        if let destinationVolume, destinationVolume.id != sourceVolume.id {
+            guard let sourceRoot = availabilityChecker.resolveLocalRoot(for: sourceVolume),
+                  let destinationRoot = availabilityChecker.resolveLocalRoot(for: destinationVolume) else {
+                throw DiskShelfError.unavailable("Unable to resolve Volume physical roots.")
+            }
+            let sourcePhysicalRoot = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
+            let destinationPhysicalRoot = destinationRoot.resolvingSymlinksInPath().standardizedFileURL.path
+            samePhysicalRoot = sourcePhysicalRoot == destinationPhysicalRoot
+            if !samePhysicalRoot, action.fingerprint.entryType == .folder, let destinationPath {
+                let sourcePhysicalPath = URL(fileURLWithPath: sourcePhysicalRoot)
+                    .appendingPathComponent(sourcePath)
+                    .resolvingSymlinksInPath()
+                    .standardizedFileURL.path
+                let destinationPhysicalPath = URL(fileURLWithPath: destinationPhysicalRoot)
+                    .appendingPathComponent(destinationPath)
+                    .resolvingSymlinksInPath()
+                    .standardizedFileURL.path
+                if ScheduledActionRules.endpointPathIsInside(destinationPhysicalPath, of: sourcePhysicalPath) {
+                    throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+                }
+            } else if samePhysicalRoot, let destinationPath {
+                // Two cataloged Volumes can resolve to the same physical root; apply same-Volume rules.
+                _ = try ScheduledActionRules.validateMove(
+                    sourceRelativePath: sourcePath,
+                    destinationRelativePath: destinationPath
+                )
+            }
+        }
+
+        let sourceBackend: any FileOperationBackend
         do {
-            backend = try backendFactory(sourceVolume)
+            sourceBackend = try backendFactory(sourceVolume)
         } catch {
             return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
-        defer { backend.close() }
+        defer { sourceBackend.close() }
+
+        var ownedDestinationBackend: (any FileOperationBackend)?
+        let destinationBackend: any FileOperationBackend
+        if let destinationVolume, !samePhysicalRoot {
+            do {
+                let created = try backendFactory(destinationVolume)
+                ownedDestinationBackend = created
+                destinationBackend = created
+            } catch {
+                return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
+            }
+        } else {
+            destinationBackend = sourceBackend
+        }
+        defer { ownedDestinationBackend?.close() }
 
         let liveSource: BackendMetadata?
         do {
-            liveSource = try backend.metadata(at: sourcePath)
+            liveSource = try sourceBackend.metadata(at: sourcePath)
         } catch {
             return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
@@ -93,7 +148,7 @@ public enum ScheduledActionExecutor {
         if action.kind == .move, let destinationPath {
             let parent = ScheduledActionRules.parentFolder(of: destinationPath)
             do {
-                destinationParentLive = try backend.metadata(at: parent)
+                destinationParentLive = try destinationBackend.metadata(at: parent)
             } catch {
                 return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
             }
@@ -125,7 +180,7 @@ public enum ScheduledActionExecutor {
         switch action.kind {
         case .delete:
             do {
-                try backend.delete(at: sourcePath)
+                try sourceBackend.delete(at: sourcePath)
                 action.status = .completed
                 action.completedAt = Date()
                 action.resultMessage = "Permanently deleted"
@@ -136,34 +191,100 @@ public enum ScheduledActionExecutor {
             }
 
         case .move:
-            let affectedVolumes = affectedVolumeIDs(source: sourceVolume, destination: destinationVolume)
+            let affectedVolumes = Self.affectedVolumeIDs(source: sourceVolume, destination: destinationVolume)
             guard let destinationPath else {
                 return try await fail(
                     action: action,
-                    error: DiskShelfError.invalidInput("Move destination path is missing"),
+                    error: DiskShelfError.invalidInput("Move destination is missing"),
                     affectedVolumeIDs: affectedVolumes,
                     store: store
                 )
             }
+
+            if samePhysicalRoot {
+                do {
+                    let resolved = try ScheduledActionRules.uniqueDestinationPath(for: destinationPath) { candidate in
+                        try sourceBackend.metadata(at: candidate) != nil
+                    }
+                    try sourceBackend.rename(from: sourcePath, to: resolved)
+                    action.resolvedDestinationPath = resolved
+                    action.status = .completed
+                    action.completedAt = Date()
+                    action.resultMessage = Self.moveResultMessage(resolved: resolved, desired: destinationPath)
+                    try await store.updateScheduledAction(action)
+                    return ActionExecutionResult(action: action, affectedVolumeIDs: affectedVolumes)
+                } catch {
+                    return try await fail(action: action, error: error, affectedVolumeIDs: affectedVolumes, store: store)
+                }
+            }
+
+            // Cross-Volume: copy + verify into a temporary destination path, finalize, then delete source.
+            let tempPath = TransferEngine.temporaryPath(near: destinationPath)
+            action.workingTempPath = tempPath
+            try await store.updateScheduledAction(action)
+
             do {
-                let resolved = try ScheduledActionRules.uniqueDestinationPath(for: destinationPath) { candidate in
-                    try backend.metadata(at: candidate) != nil
-                }
-                try backend.rename(from: sourcePath, to: resolved)
-                action.resolvedDestinationPath = resolved
-                action.status = .completed
-                action.completedAt = Date()
-                if resolved == destinationPath {
-                    action.resultMessage = "Moved to /\(resolved)"
-                } else {
-                    action.resultMessage = "Moved to /\(resolved) (auto-renamed to avoid overwriting an existing item)"
-                }
-                try await store.updateScheduledAction(action)
-                return ActionExecutionResult(action: action, affectedVolumeIDs: affectedVolumes)
+                try TransferEngine.copyAndVerify(
+                    sourcePath: sourcePath,
+                    source: sourceBackend,
+                    destinationPath: tempPath,
+                    destination: destinationBackend
+                )
             } catch {
+                let cleaned = TransferEngine.cleanupPartial(destination: destinationBackend, at: tempPath)
+                if cleaned {
+                    action.workingTempPath = nil
+                }
                 return try await fail(action: action, error: error, affectedVolumeIDs: affectedVolumes, store: store)
             }
+
+            let resolved: String
+            do {
+                resolved = try ScheduledActionRules.uniqueDestinationPath(for: destinationPath) { candidate in
+                    try destinationBackend.metadata(at: candidate) != nil
+                }
+                try destinationBackend.rename(from: tempPath, to: resolved)
+            } catch {
+                let cleaned = TransferEngine.cleanupPartial(destination: destinationBackend, at: tempPath)
+                if cleaned {
+                    action.workingTempPath = nil
+                }
+                let wrapped = DiskShelfError.fileOperation(
+                    "Copied item could not be finalized at /\(destinationPath): \(error.localizedDescription)"
+                )
+                return try await fail(action: action, error: wrapped, affectedVolumeIDs: affectedVolumes, store: store)
+            }
+
+            action.resolvedDestinationPath = resolved
+            action.workingTempPath = nil
+
+            do {
+                try sourceBackend.delete(at: sourcePath)
+            } catch {
+                let wrapped = DiskShelfError.fileOperation(
+                    "Destination copied to /\(resolved), but deleting the source failed: \(error.localizedDescription)"
+                )
+                return try await fail(action: action, error: wrapped, affectedVolumeIDs: affectedVolumes, store: store)
+            }
+
+            action.status = .completed
+            action.completedAt = Date()
+            action.errorMessage = nil
+            action.resultMessage = Self.moveResultMessage(resolved: resolved, desired: destinationPath)
+            try await store.updateScheduledAction(action)
+            return ActionExecutionResult(action: action, affectedVolumeIDs: affectedVolumes)
         }
+    }
+
+    private static func supportsLocalActions(_ kind: VolumeKind) -> Bool {
+        kind == .folder || kind == .removable
+    }
+
+    private static func moveResultMessage(resolved: String, desired: String) -> String {
+        if resolved == desired {
+            return "Moved to /\(resolved)"
+        }
+        return "Moved to /\(resolved) (auto-renamed to avoid overwriting an existing item)"
     }
 
     private static func affectedVolumeIDs(source: Volume, destination: Volume?) -> [Int64] {

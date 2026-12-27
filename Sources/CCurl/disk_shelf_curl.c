@@ -46,6 +46,31 @@ CURLcode ds_curl_perform(CURL *handle) {
     return curl_easy_perform(handle);
 }
 
+CURLcode ds_curl_perform_quote(CURL *handle, const char *url, const char *userpwd, int useSSL, long connectTimeout, long timeout, const char *const *commands, int commandCount) {
+    ds_curl_configure(handle, url, userpwd, useSSL, connectTimeout, timeout);
+    struct curl_slist *list = NULL;
+    for (int i = 0; i < commandCount; i++) {
+        if (commands[i] == NULL) {
+            continue;
+        }
+        struct curl_slist *next = curl_slist_append(list, commands[i]);
+        if (next == NULL) {
+            curl_slist_free_all(list);
+            return CURLE_OUT_OF_MEMORY;
+        }
+        list = next;
+    }
+    curl_easy_setopt(handle, CURLOPT_QUOTE, list);
+    curl_easy_setopt(handle, CURLOPT_NOBODY, 1L);
+    CURLcode code = curl_easy_perform(handle);
+    curl_easy_setopt(handle, CURLOPT_QUOTE, NULL);
+    curl_easy_setopt(handle, CURLOPT_NOBODY, 0L);
+    if (list != NULL) {
+        curl_slist_free_all(list);
+    }
+    return code;
+}
+
 const char *ds_curl_strerror(CURLcode code) {
     return curl_easy_strerror(code);
 }

@@ -57,6 +57,11 @@ public enum ScheduledActionExecutor {
             destinationVolume = resolvedDestinationVolume
         }
 
+        if let destinationVolume,
+           destinationVolume.id != sourceVolume.id,
+           Self.isFTPKind(sourceVolume.kind) || Self.isFTPKind(destinationVolume.kind) {
+            throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+        }
         guard Self.supportsScheduledActions(sourceVolume.kind) else {
             throw DiskShelfError.unsupported("Scheduled actions for \(sourceVolume.kind.displayName) Volumes are not available yet.")
         }
@@ -283,7 +288,11 @@ public enum ScheduledActionExecutor {
     }
 
     private static func supportsScheduledActions(_ kind: VolumeKind) -> Bool {
-        kind == .folder || kind == .removable || kind == .smb
+        kind == .folder || kind == .removable || kind == .smb || kind == .ftp || kind == .ftps
+    }
+
+    private static func isFTPKind(_ kind: VolumeKind) -> Bool {
+        kind == .ftp || kind == .ftps
     }
 
     private static func supportsLocalRootResolution(_ kind: VolumeKind) -> Bool {

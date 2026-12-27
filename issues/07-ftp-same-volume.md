@@ -4,10 +4,10 @@
 
 **Blocked by:** 04.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] FTP/FTPS availability check opens a lightweight root listing with stored credentials and reports Online/Offline reason.
-- [ ] Same-Volume Move uses `RNFR`/`RNTO`; Delete uses `DELE` and recursive `RMD`, including destination auto-rename.
-- [ ] FTP fingerprint verification follows the design matrix (type/size; optional mtime ±60s; no fileID; symlink target when present).
-- [ ] Cross-Volume Move involving FTP is clearly rejected until Ticket 08.
-- [ ] Tests cover FTP backend metadata/operations and command construction with mocks/fake transport, path encoding, and failure states.
+- [x] FTP/FTPS availability check opens a lightweight root listing with stored credentials and reports Online/Offline reason.
+- [x] Same-Volume Move uses `RNFR`/`RNTO`; Delete uses `DELE` and recursive `RMD`, including destination auto-rename.
+- [x] FTP fingerprint verification follows the design matrix (type/size; optional mtime ±60s; no fileID; symlink target when present).
+- [x] Cross-Volume Move involving FTP is clearly rejected until Ticket 08.
+- [x] Tests cover FTP backend metadata/operations and command construction with mocks/fake transport, path encoding, and failure states.

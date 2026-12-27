@@ -214,7 +214,20 @@ public struct VolumeBackendFactory: Sendable {
             return MountedFileBackend(rootURL: mountedURL, onClose: cleanup)
 
         case .ftp, .ftps:
-            throw DiskShelfError.unsupported("Scheduled actions for \(volume.kind.displayName) Volumes are not available yet.")
+            guard let url = URL(string: volume.endpoint), let host = url.host, !host.isEmpty else {
+                throw DiskShelfError.ftp("Invalid FTP endpoint: \(volume.endpoint)")
+            }
+            let password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
+            if let username = volume.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !username.isEmpty,
+               username.lowercased() != "anonymous",
+               password == nil {
+                throw DiskShelfError.ftp("Missing stored credentials for FTP user “\(username)”")
+            }
+            guard let configuration = FTPConfiguration.from(volume: volume, password: password) else {
+                throw DiskShelfError.ftp("Invalid FTP endpoint: \(volume.endpoint)")
+            }
+            return FTPFileBackend(configuration: configuration)
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CCurl
 import CryptoKit
 
@@ -136,6 +137,56 @@ public struct FTPClient: Sendable {
                 return box.hasher.finalize().map { String(format: "%02x", $0) }.joined()
             }
             if isCancelled() { throw DiskShelfError.cancelled }
+            throw DiskShelfError.ftp(String(cString: ds_curl_strerror(code)))
+        }
+    }
+
+    func performQuote(commands: [String]) throws {
+        guard !commands.isEmpty else { return }
+        guard let handle = ds_curl_easy_init() else {
+            throw DiskShelfError.ftp("Unable to initialize libcurl")
+        }
+        defer { ds_curl_easy_cleanup(handle) }
+
+        let user = configuration.username.isEmpty ? "anonymous" : configuration.username
+        let password = configuration.password ?? (configuration.username.isEmpty || configuration.username == "anonymous" ? "anonymous@" : "")
+        let credentials = "\(user):\(password)"
+        let rootURL = FTPURLBuilder.url(configuration: configuration, relativePath: "", isDirectory: true)
+        let transportURL: String
+        if configuration.useTLS, rootURL.hasPrefix("ftps://") {
+            transportURL = "ftp://" + rootURL.dropFirst("ftps://".count)
+        } else {
+            transportURL = rootURL
+        }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = commands.map { strdup($0) }
+        defer {
+            for pointer in cStrings {
+                if let pointer {
+                    free(UnsafeMutableRawPointer(pointer))
+                }
+            }
+        }
+        let pointers: [UnsafePointer<CChar>?] = cStrings.map { pointer in
+            pointer.map { UnsafePointer($0) }
+        }
+        let count = commands.count
+        let code = transportURL.withCString { urlPointer in
+            credentials.withCString { credentialsPointer in
+                pointers.withUnsafeBufferPointer { buffer in
+                    ds_curl_perform_quote(
+                        handle,
+                        urlPointer,
+                        credentialsPointer,
+                        configuration.useTLS ? 1 : 0,
+                        30,
+                        0,
+                        buffer.baseAddress,
+                        Int32(count)
+                    )
+                }
+            }
+        }
+        if code.rawValue != 0 {
             throw DiskShelfError.ftp(String(cString: ds_curl_strerror(code)))
         }
     }

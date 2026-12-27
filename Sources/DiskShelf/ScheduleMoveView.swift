@@ -52,6 +52,11 @@ struct ScheduleMoveView: View {
                 return .success(validated)
             }
             _ = try ScheduledActionRules.validateRelativePath(entry.relativePath)
+            let sourceIsFTP = sourceVolume.kind == .ftp || sourceVolume.kind == .ftps
+            let destinationIsFTP = destinationVolume.kind == .ftp || destinationVolume.kind == .ftps
+            if destinationVolume.id != sourceVolume.id, sourceIsFTP || destinationIsFTP {
+                throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+            }
             let localKinds: Set<VolumeKind> = [.folder, .removable]
             if localKinds.contains(sourceVolume.kind), localKinds.contains(destinationVolume.kind) {
                 try ScheduledActionRules.validateCrossVolumeMoveEndpoints(

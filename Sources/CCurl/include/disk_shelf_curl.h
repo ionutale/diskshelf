@@ -19,6 +19,7 @@ void ds_curl_set_write_callback(CURL *handle, ds_curl_write_cb callback, void *u
 void ds_curl_set_xferinfo_callback(CURL *handle, ds_curl_xferinfo_cb callback, void *userdata);
 void ds_curl_configure(CURL *handle, const char *url, const char *userpwd, int useSSL, long connectTimeout, long timeout);
 CURLcode ds_curl_perform(CURL *handle);
+CURLcode ds_curl_perform_quote(CURL *handle, const char *url, const char *userpwd, int useSSL, long connectTimeout, long timeout, const char *const *commands, int commandCount);
 const char *ds_curl_strerror(CURLcode code);
 CURL *ds_curl_easy_init(void);
 void ds_curl_easy_cleanup(CURL *handle);

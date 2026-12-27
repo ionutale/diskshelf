@@ -18,19 +18,23 @@ public enum VolumeAvailability: Equatable, Sendable {
 /// Resolves and checks whether a Volume is reachable before scheduled actions are approved or executed.
 public struct VolumeAvailabilityChecker: Sendable {
     public typealias MountedVolumesProvider = @Sendable () -> [URL]
+    public typealias FTPTransportProvider = @Sendable (FTPConfiguration) -> any FTPTransport
 
     private let mountedVolumesProvider: MountedVolumesProvider
     private let credentialStore: any CredentialStore
     private let mounter: any SMBMounting
+    private let ftpClientProvider: FTPTransportProvider
 
     public init(
         mountedVolumes: @escaping MountedVolumesProvider = { VolumeAvailabilityChecker.systemMountedVolumes() },
         credentialStore: any CredentialStore = KeychainCredentialStore(),
-        mounter: any SMBMounting = NetFSMBMounter()
+        mounter: any SMBMounting = NetFSMBMounter(),
+        ftpClientProvider: @escaping FTPTransportProvider = { FTPClient(configuration: $0) }
     ) {
         self.mountedVolumesProvider = mountedVolumes
         self.credentialStore = credentialStore
         self.mounter = mounter
+        self.ftpClientProvider = ftpClientProvider
     }
 
     public static func systemMountedVolumes() -> [URL] {
@@ -70,7 +74,7 @@ public struct VolumeAvailabilityChecker: Sendable {
         case .smb:
             return checkSMB(volume)
         case .ftp, .ftps:
-            return .offline(reason: "FTP availability checks are not available yet")
+            return checkFTP(volume)
         }
     }
 
@@ -89,6 +93,35 @@ public struct VolumeAvailabilityChecker: Sendable {
         }
     }
 
+
+
+    private func checkFTP(_ volume: Volume) -> VolumeAvailability {
+        guard let url = URL(string: volume.endpoint), let host = url.host, !host.isEmpty else {
+            return .offline(reason: "Invalid FTP endpoint: \(volume.endpoint)")
+        }
+        let password: String?
+        do {
+            password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
+        } catch {
+            return .offline(reason: "Unable to read FTP credentials: \(error.localizedDescription)")
+        }
+        if let username = volume.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !username.isEmpty,
+           username.lowercased() != "anonymous",
+           password == nil {
+            return .offline(reason: "Missing stored credentials for FTP user “\(username)”")
+        }
+        guard let configuration = FTPConfiguration.from(volume: volume, password: password) else {
+            return .offline(reason: "Invalid FTP endpoint: \(volume.endpoint)")
+        }
+        do {
+            let client = ftpClientProvider(configuration)
+            _ = try client.list(relativePath: "")
+            return .online
+        } catch {
+            return .offline(reason: "FTP connection failed: \(error.localizedDescription)")
+        }
+    }
 
     private func checkSMB(_ volume: Volume) -> VolumeAvailability {
         guard let target = SMBTarget.parseEndpoint(volume.endpoint) else {

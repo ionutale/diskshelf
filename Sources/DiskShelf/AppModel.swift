@@ -911,11 +911,15 @@ final class AppModel: ObservableObject {
     }
 
     private static func supportsScheduledActions(_ kind: VolumeKind) -> Bool {
-        kind == .folder || kind == .removable || kind == .smb
+        kind == .folder || kind == .removable || kind == .smb || kind == .ftp || kind == .ftps
     }
 
     private static func supportsLocalRootResolution(_ kind: VolumeKind) -> Bool {
         kind == .folder || kind == .removable
+    }
+
+    private static func isFTPKind(_ kind: VolumeKind) -> Bool {
+        kind == .ftp || kind == .ftps
     }
 
     func reloadScheduledActions() async {
@@ -1016,7 +1020,7 @@ final class AppModel: ObservableObject {
         func availability(for volume: Volume) -> VolumeAvailability {
             if let cached = localAvailability[volume.id] { return cached }
             let checked: VolumeAvailability
-            if volume.kind == .smb,
+            if (volume.kind == .smb || Self.isFTPKind(volume.kind)),
                let existing = volumeAvailability[volume.id],
                existing != .checking {
                 checked = existing
@@ -1228,6 +1232,10 @@ final class AppModel: ObservableObject {
             return false
         }
         do {
+            if destinationVolume.id != sourceVolume.id,
+               Self.isFTPKind(sourceVolume.kind) || Self.isFTPKind(destinationVolume.kind) {
+                throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+            }
             let destinationRelativePath = try ScheduledActionRules.destinationPath(
                 folder: destinationFolder,
                 filename: destinationFilename

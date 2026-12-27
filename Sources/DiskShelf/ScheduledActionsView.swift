@@ -46,7 +46,7 @@ struct ScheduledActionsView: View {
             }
         }
         .alert(
-            confirmation.map { $0.overrideConflict ? "Run Anyway and Permanently Delete?" : "Permanently Delete?" } ?? "",
+            confirmation.map { confirmationTitle(for: $0) } ?? "",
             isPresented: Binding(
                 get: { confirmation != nil },
                 set: { if !$0 { confirmation = nil } }
@@ -56,7 +56,7 @@ struct ScheduledActionsView: View {
             Button("Cancel", role: .cancel) {
                 confirmation = nil
             }
-            Button(request.overrideConflict ? "Run Anyway" : "Delete Permanently", role: .destructive) {
+            Button(confirmationButtonTitle(for: request), role: .destructive) {
                 let action = request.action
                 let override = request.overrideConflict
                 confirmation = nil
@@ -120,18 +120,44 @@ struct ScheduledActionsView: View {
         return model.volumes.filter { ids.contains($0.id) }
     }
 
+    private func confirmationTitle(for request: ActionConfirmationRequest) -> String {
+        if request.overrideConflict {
+            return request.action.kind == .move ? "Run Anyway and Move?" : "Run Anyway and Permanently Delete?"
+        }
+        return request.action.kind == .move ? "Move Item?" : "Permanently Delete?"
+    }
+
+    private func confirmationButtonTitle(for request: ActionConfirmationRequest) -> String {
+        if request.overrideConflict { return "Run Anyway" }
+        return request.action.kind == .move ? "Move Item" : "Delete Permanently"
+    }
+
     private func confirmationMessage(for request: ActionConfirmationRequest) -> String {
         let action = request.action
-        let volumeName = model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
+        let sourceVolumeName = model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
         let displayPath = action.sourceRelativePath.isEmpty ? "/" : action.sourceRelativePath
         let itemName = action.fingerprint.name.isEmpty
             ? (action.sourceRelativePath as NSString).lastPathComponent
             : action.fingerprint.name
+        if action.kind == .move {
+            let destinationID = action.destinationVolumeID ?? action.sourceVolumeID
+            let destinationVolumeName = model.volume(id: destinationID)?.name ?? "Unavailable Volume"
+            let destinationPath = action.destinationRelativePath ?? ""
+            if request.overrideConflict {
+                let reason = action.errorMessage ?? "Live metadata no longer matches the recorded Snapshot."
+                return "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will move “\(itemName)” as it exists now from \(sourceVolumeName) at /\(displayPath) to \(destinationVolumeName) at /\(destinationPath). An existing destination is auto-renamed, never overwritten."
+            }
+            var message = "This will move “\(itemName)” from \(sourceVolumeName) at /\(displayPath) to \(destinationVolumeName) at /\(destinationPath). The live source and destination folder are verified first; an existing destination is auto-renamed, never overwritten."
+            if let notBefore = action.notBefore {
+                message += " Not-before: \(formatDate(notBefore))."
+            }
+            return message
+        }
         if request.overrideConflict {
             let reason = action.errorMessage ?? "Live metadata no longer matches the recorded Snapshot."
-            return "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will permanently delete “\(itemName)” as it exists now on \(volumeName) at /\(displayPath). There is no Trash and this cannot be undone."
+            return "The live item no longer matches the recorded Snapshot (\(reason)). Running anyway will permanently delete “\(itemName)” as it exists now on \(sourceVolumeName) at /\(displayPath). There is no Trash and this cannot be undone."
         }
-        var message = "This will permanently delete “\(itemName)” from \(volumeName) at /\(displayPath). There is no Trash and this cannot be undone."
+        var message = "This will permanently delete “\(itemName)” from \(sourceVolumeName) at /\(displayPath). There is no Trash and this cannot be undone."
         if let notBefore = action.notBefore {
             message += " Not-before: \(formatDate(notBefore))."
         }
@@ -213,6 +239,14 @@ private struct ScheduledActionRow: View {
                             .background(Color.red.opacity(0.15), in: Capsule())
                             .foregroundStyle(.red)
                     }
+                    if model.isScheduledActionDestinationMissing(action) {
+                        Text("Destination Missing")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.red)
+                    }
                 }
                 HStack(spacing: 5) {
                     Image(systemName: "externaldrive")
@@ -227,6 +261,25 @@ private struct ScheduledActionRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(action.sourceRelativePath)
+                }
+                if action.kind == .move, let destinationPath = action.destinationRelativePath {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("To")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(destinationVolumeName)
+                            .font(.callout.weight(.medium))
+                        Text("·")
+                            .foregroundStyle(.secondary)
+                        Text("/" + destinationPath)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(destinationPath)
+                    }
                 }
                 if let notBefore = action.notBefore {
                     HStack(spacing: 4) {
@@ -280,7 +333,9 @@ private struct ScheduledActionRow: View {
                 .controlSize(.small)
                 .disabled(!model.canApproveScheduledAction(action, now: now))
                 .help(approvalHelp)
-            } else if action.status == .conflict && !model.isScheduledActionSourceMissing(action) {
+            } else if action.status == .conflict
+                        && !model.isScheduledActionSourceMissing(action)
+                        && !model.isScheduledActionDestinationMissing(action) {
                 Button("Run Anyway…") {
                     onRunAnyway()
                 }
@@ -311,13 +366,24 @@ private struct ScheduledActionRow: View {
         if model.isScheduledActionSourceMissing(action) {
             return "Source is missing; cancel this action"
         }
-        return action.status == .conflict
-            ? "Override the metadata mismatch after confirmation"
+        if model.isScheduledActionDestinationMissing(action) {
+            return "Destination folder is missing; cancel this action"
+        }
+        if action.status == .conflict {
+            return "Override the metadata mismatch after confirmation"
+        }
+        return action.kind == .move
+            ? "Review and move this item"
             : "Review and permanently delete this item"
     }
 
     private var volumeName: String {
         model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
+    }
+
+    private var destinationVolumeName: String {
+        let destinationID = action.destinationVolumeID ?? action.sourceVolumeID
+        return model.volume(id: destinationID)?.name ?? "Unavailable Volume"
     }
 }
 

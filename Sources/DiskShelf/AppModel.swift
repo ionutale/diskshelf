@@ -59,6 +59,7 @@ enum AppSheet: Identifiable {
     case duplicates
     case compareSnapshots
     case scheduleDelete(entry: Entry, volumeID: Int64)
+    case scheduleMove(entry: Entry, volumeID: Int64)
 
     var id: String {
         switch self {
@@ -69,6 +70,7 @@ enum AppSheet: Identifiable {
         case .duplicates: return "duplicates"
         case .compareSnapshots: return "compareSnapshots"
         case .scheduleDelete(let entry, let volumeID): return "scheduleDelete-\(entry.id)-\(volumeID)"
+        case .scheduleMove(let entry, let volumeID): return "scheduleMove-\(entry.id)-\(volumeID)"
         }
     }
 }
@@ -140,6 +142,7 @@ final class AppModel: ObservableObject {
     @Published var showingScheduledActions: Bool = false
     @Published var scheduledActionInFlightIDs: Set<Int64> = []
     @Published var missingScheduledActionIDs: Set<Int64> = []
+    @Published var missingScheduledActionDestinationIDs: Set<Int64> = []
     @Published var volumeAvailability: [Int64: VolumeAvailability] = [:]
     @Published var isCheckingScheduledActionSources: Bool = false
 
@@ -977,30 +980,59 @@ final class AppModel: ObservableObject {
         guard isScheduledActionDue(action, now: now) else { return false }
         guard areRequiredVolumesOnline(for: action) else { return false }
         if overrideConflict {
-            return action.status == .conflict && !missingScheduledActionIDs.contains(action.id)
+            return action.status == .conflict
+                && !missingScheduledActionIDs.contains(action.id)
+                && !missingScheduledActionDestinationIDs.contains(action.id)
         }
         return action.status == .pending
     }
 
-    /// Re-checks pending/conflict actions against live local/removable sources and availability.
+    func isScheduledActionDestinationMissing(_ action: ScheduledAction) -> Bool {
+        missingScheduledActionDestinationIDs.contains(action.id)
+    }
+
+    /// Re-checks pending/conflict actions against live local/removable Volumes and availability.
     /// Metadata mismatches become Conflict; matching entries return to Pending; offline Volumes stay Pending.
     func refreshScheduledActionChecks() async {
         let checker = VolumeAvailabilityChecker()
         var localAvailability: [Int64: VolumeAvailability] = [:]
-        var missing: Set<Int64> = []
+        var missingSource: Set<Int64> = []
+        var missingDestination: Set<Int64> = []
         var changed: [ScheduledAction] = []
+
+        func availability(for volume: Volume) -> VolumeAvailability {
+            if let cached = localAvailability[volume.id] { return cached }
+            let checked = checker.check(volume)
+            localAvailability[volume.id] = checked
+            return checked
+        }
+
         for action in scheduledActions where action.status == .pending || action.status == .conflict {
-            guard let volume = volume(id: action.sourceVolumeID),
-                  volume.kind == .folder || volume.kind == .removable else { continue }
-            let availability: VolumeAvailability
-            if let cached = localAvailability[volume.id] {
-                availability = cached
-            } else {
-                availability = checker.check(volume)
-                localAvailability[volume.id] = availability
+            guard let sourceVolume = volume(id: action.sourceVolumeID),
+                  sourceVolume.kind == .folder || sourceVolume.kind == .removable else { continue }
+
+            var destinationVolume: Volume?
+            if action.kind == .move {
+                let destinationID = action.destinationVolumeID ?? action.sourceVolumeID
+                if destinationID == sourceVolume.id {
+                    destinationVolume = sourceVolume
+                } else if let candidate = volume(id: destinationID),
+                          candidate.kind == .folder || candidate.kind == .removable {
+                    destinationVolume = candidate
+                } else {
+                    // Destination Volume kind support is added by later tickets.
+                    continue
+                }
             }
-            guard let normalizedPath = try? ScheduledActionRules.validateRelativePath(action.sourceRelativePath) else {
-                missing.insert(action.id)
+
+            let sourceAvailability = availability(for: sourceVolume)
+            var destinationAvailability: VolumeAvailability?
+            if action.kind == .move {
+                destinationAvailability = destinationVolume.map { availability(for: $0) }
+            }
+
+            guard let normalizedSource = try? ScheduledActionRules.validateRelativePath(action.sourceRelativePath) else {
+                missingSource.insert(action.id)
                 var revised = action
                 revised.status = .conflict
                 revised.errorMessage = ScheduledActionRules.missingSourceMessage
@@ -1015,18 +1047,37 @@ final class AppModel: ObservableObject {
                 }
                 continue
             }
-            var live: BackendMetadata?
-            if availability == .online, let rootURL = checker.resolveLocalRoot(for: volume) {
-                live = try? MountedFileBackend(rootURL: rootURL).metadata(at: normalizedPath)
+
+            var liveSource: BackendMetadata?
+            if sourceAvailability == .online, let sourceRoot = checker.resolveLocalRoot(for: sourceVolume) {
+                liveSource = try? MountedFileBackend(rootURL: sourceRoot).metadata(at: normalizedSource)
             }
+
+            var liveDestinationParent: BackendMetadata?
+            if action.kind == .move,
+               sourceAvailability == .online,
+               destinationAvailability == .online,
+               let destinationVolume,
+               let rawDestinationPath = action.destinationRelativePath,
+               (try? ScheduledActionRules.validateRelativePath(rawDestinationPath)) != nil,
+               let destinationRoot = checker.resolveLocalRoot(for: destinationVolume) {
+                let parent = ScheduledActionRules.parentFolder(of: rawDestinationPath)
+                liveDestinationParent = try? MountedFileBackend(rootURL: destinationRoot).metadata(at: parent)
+            }
+
             let evaluation = ScheduledActionEvaluator.evaluate(
                 action: action,
-                availability: availability,
-                live: live,
-                volumeKind: volume.kind
+                availability: sourceAvailability,
+                live: liveSource,
+                volumeKind: sourceVolume.kind,
+                destinationAvailability: destinationAvailability,
+                destinationParentLive: liveDestinationParent
             )
             if evaluation.isMissingSource {
-                missing.insert(action.id)
+                missingSource.insert(action.id)
+            }
+            if evaluation.isMissingDestinationParent {
+                missingDestination.insert(action.id)
             }
             if evaluation.action != action {
                 do {
@@ -1037,6 +1088,7 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+
         if !localAvailability.isEmpty {
             var merged = volumeAvailability
             for (id, availability) in localAvailability {
@@ -1044,7 +1096,8 @@ final class AppModel: ObservableObject {
             }
             volumeAvailability = merged
         }
-        missingScheduledActionIDs = missing
+        missingScheduledActionIDs = missingSource
+        missingScheduledActionDestinationIDs = missingDestination
         if !changed.isEmpty {
             do {
                 scheduledActions = try await store.scheduledActions()
@@ -1079,6 +1132,93 @@ final class AppModel: ObservableObject {
             return
         }
         sheet = .scheduleDelete(entry: entry, volumeID: volumeID)
+    }
+
+    func presentScheduleMove(entry: Entry, volumeID: Int64) {
+        guard let volume = volume(id: volumeID) else { return }
+        guard !entry.relativePath.isEmpty else {
+            alertMessage = "The Volume root cannot be scheduled for a Move."
+            return
+        }
+        guard !entry.isTombstone else {
+            alertMessage = "This entry was already deleted and cannot be scheduled for a Move."
+            return
+        }
+        guard volume.kind == .folder || volume.kind == .removable else {
+            alertMessage = "Scheduled actions for \(volume.kind.displayName) Volumes are not available yet."
+            return
+        }
+        sheet = .scheduleMove(entry: entry, volumeID: volumeID)
+    }
+
+    func folderOptionsForLatestSnapshot(volumeID: Int64) async -> [String] {
+        guard let latest = snapshotsByVolume[volumeID]?.first else { return [] }
+        do {
+            let all = try await store.entries(snapshotID: latest.id, includeTombstones: false)
+            return all
+                .filter { $0.entryType == .folder && !$0.relativePath.isEmpty }
+                .map(\.relativePath)
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        } catch {
+            return []
+        }
+    }
+
+    func scheduleMove(
+        entry: Entry,
+        sourceVolume: Volume,
+        destinationVolume: Volume,
+        destinationFolder: String,
+        destinationFilename: String,
+        notBefore: Date? = nil
+    ) async -> Bool {
+        guard !entry.relativePath.isEmpty else {
+            alertMessage = "The Volume root cannot be scheduled for a Move."
+            return false
+        }
+        guard !entry.isTombstone else {
+            alertMessage = "This entry was already deleted and cannot be scheduled for a Move."
+            return false
+        }
+        guard (sourceVolume.kind == .folder || sourceVolume.kind == .removable),
+              (destinationVolume.kind == .folder || destinationVolume.kind == .removable) else {
+            alertMessage = "Scheduled actions for this Volume kind are not available yet."
+            return false
+        }
+        guard destinationVolume.id == sourceVolume.id else {
+            alertMessage = "Cross-Volume Move is not available yet."
+            return false
+        }
+        do {
+            let destinationRelativePath = try ScheduledActionRules.destinationPath(
+                folder: destinationFolder,
+                filename: destinationFilename
+            )
+            _ = try ScheduledActionRules.validateMove(
+                sourceRelativePath: entry.relativePath,
+                destinationRelativePath: destinationRelativePath
+            )
+            let snapshotDate = findSnapshot(id: entry.snapshotID)?.scannedAt
+            let action = ScheduledAction(
+                kind: .move,
+                sourceVolumeID: sourceVolume.id,
+                sourceRelativePath: entry.relativePath,
+                destinationVolumeID: destinationVolume.id,
+                destinationRelativePath: destinationRelativePath,
+                sourceSnapshotID: entry.snapshotID > 0 ? entry.snapshotID : nil,
+                sourceSnapshotScannedAt: snapshotDate,
+                fingerprint: ActionFingerprint(entry: entry),
+                createdAt: Date(),
+                notBefore: notBefore,
+                status: .pending
+            )
+            _ = try await store.insertScheduledAction(action)
+            await reloadScheduledActions()
+            return true
+        } catch {
+            report(error)
+            return false
+        }
     }
 
     func scheduleDelete(entry: Entry, volume: Volume, notBefore: Date? = nil) async -> Bool {

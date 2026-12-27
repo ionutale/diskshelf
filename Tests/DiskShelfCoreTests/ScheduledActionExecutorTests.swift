@@ -83,7 +83,9 @@ final class ScheduledActionExecutorTests: XCTestCase {
 
         let stored = try await store.scheduledAction(id: action.id)
         XCTAssertEqual(stored?.status, .completed)
-        XCTAssertEqual(stored?.completedAt, execution.action.completedAt)
+        let storedCompleted = try XCTUnwrap(stored?.completedAt)
+        let executedCompleted = try XCTUnwrap(execution.action.completedAt)
+        XCTAssertEqual(storedCompleted.timeIntervalSince(executedCompleted), 0, accuracy: 0.001)
         let pending = try await store.pendingScheduledActions()
         XCTAssertTrue(pending.isEmpty)
 

@@ -284,6 +284,9 @@ private struct EntryTableView: View {
                        !entry.relativePath.isEmpty,
                        !entry.isTombstone {
                         Divider()
+                        Button("Schedule Move…") {
+                            model.presentScheduleMove(entry: entry, volumeID: volume.id)
+                        }
                         Button("Schedule Delete…", role: .destructive) {
                             model.presentScheduleDelete(entry: entry, volumeID: volume.id)
                         }

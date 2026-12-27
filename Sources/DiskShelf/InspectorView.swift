@@ -74,12 +74,20 @@ struct InspectorView: View {
                (volume.kind == .folder || volume.kind == .removable),
                !entry.relativePath.isEmpty,
                !entry.isTombstone {
-                Button(role: .destructive) {
-                    model.presentScheduleDelete(entry: entry, volumeID: volumeID)
-                } label: {
-                    Label("Schedule Delete…", systemImage: "trash")
+                HStack(spacing: 8) {
+                    Button {
+                        model.presentScheduleMove(entry: entry, volumeID: volumeID)
+                    } label: {
+                        Label("Schedule Move…", systemImage: "arrow.right.doc.on.clipboard")
+                    }
+                    .controlSize(.small)
+                    Button(role: .destructive) {
+                        model.presentScheduleDelete(entry: entry, volumeID: volumeID)
+                    } label: {
+                        Label("Schedule Delete…", systemImage: "trash")
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
             }
         }
     }

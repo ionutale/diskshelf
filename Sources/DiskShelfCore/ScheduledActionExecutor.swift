@@ -31,58 +31,89 @@ public enum ScheduledActionExecutor {
             let formatter = ISO8601DateFormatter()
             throw DiskShelfError.invalidInput("Action is not due until \(formatter.string(from: notBefore))")
         }
-        guard action.kind == .delete else {
-            throw DiskShelfError.unsupported("Move actions are not available yet.")
-        }
-        guard let volume = try await store.volume(id: action.sourceVolumeID) else {
+        guard let sourceVolume = try await store.volume(id: action.sourceVolumeID) else {
             throw DiskShelfError.notFound("Volume \(action.sourceVolumeID)")
         }
-        let normalizedPath = try ScheduledActionRules.validateRelativePath(action.sourceRelativePath)
+        let sourcePath = try ScheduledActionRules.validateRelativePath(action.sourceRelativePath)
 
-        let sourceAvailability = availabilityChecker.check(volume)
+        var destinationVolume: Volume?
+        var destinationPath: String?
+        if action.kind == .move {
+            guard let destinationVolumeID = action.destinationVolumeID,
+                  let resolvedDestinationVolume = try await store.volume(id: destinationVolumeID) else {
+                throw DiskShelfError.notFound("Destination Volume \(action.destinationVolumeID ?? 0)")
+            }
+            guard let rawDestinationPath = action.destinationRelativePath else {
+                throw DiskShelfError.invalidInput("Move destination path is missing")
+            }
+            destinationPath = try ScheduledActionRules.validateMove(
+                sourceRelativePath: sourcePath,
+                destinationRelativePath: rawDestinationPath
+            )
+            guard resolvedDestinationVolume.id == sourceVolume.id else {
+                throw DiskShelfError.unsupported("Cross-Volume Move is not available yet.")
+            }
+            destinationVolume = resolvedDestinationVolume
+        }
+
+        let sourceAvailability = availabilityChecker.check(sourceVolume)
         guard sourceAvailability == .online else {
             throw DiskShelfError.unavailable(
-                "Source Volume “\(volume.name)” is offline — \(sourceAvailability.offlineReason ?? "unavailable")"
+                "Source Volume “\(sourceVolume.name)” is offline — \(sourceAvailability.offlineReason ?? "unavailable")"
             )
+        }
+        var destinationAvailability: VolumeAvailability = .online
+        if let destinationVolume, destinationVolume.id != sourceVolume.id {
+            destinationAvailability = availabilityChecker.check(destinationVolume)
+            guard destinationAvailability == .online else {
+                throw DiskShelfError.unavailable(
+                    "Destination Volume “\(destinationVolume.name)” is offline — \(destinationAvailability.offlineReason ?? "unavailable")"
+                )
+            }
+        } else if destinationVolume != nil {
+            destinationAvailability = sourceAvailability
         }
 
         let backend: any FileOperationBackend
         do {
-            backend = try backendFactory(volume)
+            backend = try backendFactory(sourceVolume)
         } catch {
             return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
         defer { backend.close() }
 
-        let live: BackendMetadata?
+        let liveSource: BackendMetadata?
         do {
-            live = try backend.metadata(at: normalizedPath)
+            liveSource = try backend.metadata(at: sourcePath)
         } catch {
             return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
         }
 
-        let verification = ActionFingerprintVerifier.verify(
-            recorded: action.fingerprint,
-            live: live,
-            volumeKind: volume.kind
+        var destinationParentLive: BackendMetadata?
+        if action.kind == .move, let destinationPath {
+            let parent = ScheduledActionRules.parentFolder(of: destinationPath)
+            do {
+                destinationParentLive = try backend.metadata(at: parent)
+            } catch {
+                return try await fail(action: action, error: error, affectedVolumeIDs: [], store: store)
+            }
+        }
+
+        let evaluation = ScheduledActionEvaluator.evaluate(
+            action: action,
+            availability: sourceAvailability,
+            live: liveSource,
+            volumeKind: sourceVolume.kind,
+            destinationAvailability: action.kind == .move ? destinationAvailability : nil,
+            destinationParentLive: destinationParentLive,
+            overrideConflict: overrideConflict
         )
-
-        if verification.isMissing {
-            action.status = .conflict
-            action.errorMessage = ScheduledActionRules.missingSourceMessage
-            action.completedAt = nil
-            try await store.updateScheduledAction(action)
-            return ActionExecutionResult(action: action, affectedVolumeIDs: [])
+        if evaluation.action.status == .conflict {
+            try await store.updateScheduledAction(evaluation.action)
+            return ActionExecutionResult(action: evaluation.action, affectedVolumeIDs: [])
         }
 
-        if !verification.isMatch && !overrideConflict {
-            action.status = .conflict
-            action.errorMessage = "Conflict: " + verification.reasons.joined(separator: "; ")
-            action.completedAt = nil
-            try await store.updateScheduledAction(action)
-            return ActionExecutionResult(action: action, affectedVolumeIDs: [])
-        }
-
+        action = evaluation.action
         action.approvedAt = date
         action.startedAt = date
         action.status = .running
@@ -91,16 +122,56 @@ public enum ScheduledActionExecutor {
         action.completedAt = nil
         try await store.updateScheduledAction(action)
 
-        do {
-            try backend.delete(at: normalizedPath)
-            action.status = .completed
-            action.completedAt = Date()
-            action.resultMessage = "Permanently deleted"
-            try await store.updateScheduledAction(action)
-            return ActionExecutionResult(action: action, affectedVolumeIDs: [volume.id])
-        } catch {
-            return try await fail(action: action, error: error, affectedVolumeIDs: [volume.id], store: store)
+        switch action.kind {
+        case .delete:
+            do {
+                try backend.delete(at: sourcePath)
+                action.status = .completed
+                action.completedAt = Date()
+                action.resultMessage = "Permanently deleted"
+                try await store.updateScheduledAction(action)
+                return ActionExecutionResult(action: action, affectedVolumeIDs: [sourceVolume.id])
+            } catch {
+                return try await fail(action: action, error: error, affectedVolumeIDs: [sourceVolume.id], store: store)
+            }
+
+        case .move:
+            let affectedVolumes = affectedVolumeIDs(source: sourceVolume, destination: destinationVolume)
+            guard let destinationPath else {
+                return try await fail(
+                    action: action,
+                    error: DiskShelfError.invalidInput("Move destination path is missing"),
+                    affectedVolumeIDs: affectedVolumes,
+                    store: store
+                )
+            }
+            do {
+                let resolved = try ScheduledActionRules.uniqueDestinationPath(for: destinationPath) { candidate in
+                    try backend.metadata(at: candidate) != nil
+                }
+                try backend.rename(from: sourcePath, to: resolved)
+                action.resolvedDestinationPath = resolved
+                action.status = .completed
+                action.completedAt = Date()
+                if resolved == destinationPath {
+                    action.resultMessage = "Moved to /\(resolved)"
+                } else {
+                    action.resultMessage = "Moved to /\(resolved) (auto-renamed to avoid overwriting an existing item)"
+                }
+                try await store.updateScheduledAction(action)
+                return ActionExecutionResult(action: action, affectedVolumeIDs: affectedVolumes)
+            } catch {
+                return try await fail(action: action, error: error, affectedVolumeIDs: affectedVolumes, store: store)
+            }
         }
+    }
+
+    private static func affectedVolumeIDs(source: Volume, destination: Volume?) -> [Int64] {
+        var ids = [source.id]
+        if let destination, destination.id != source.id {
+            ids.append(destination.id)
+        }
+        return ids
     }
 
     private static func fail(

@@ -15,6 +15,10 @@ public struct ActionVerificationResult: Equatable, Sendable {
 public enum ScheduledActionRules {
     public static let missingSourceMessage = "Source no longer exists."
 
+    public static func missingDestinationParentMessage(folder: String) -> String {
+        "Destination folder no longer exists: /\(folder)"
+    }
+
     public static func validateRelativePath(_ path: String, allowRoot: Bool = false) throws -> String {
         if path.isEmpty {
             if allowRoot { return "" }
@@ -30,6 +34,78 @@ public enum ScheduledActionRules {
             }
         }
         return path
+    }
+
+    public static func validateMove(sourceRelativePath: String, destinationRelativePath: String) throws -> String {
+        let source = try validateRelativePath(sourceRelativePath)
+        let destination = try validateRelativePath(destinationRelativePath)
+        if source == destination {
+            throw DiskShelfError.invalidInput("Source and destination are the same path.")
+        }
+        if destination.hasPrefix(source + "/") {
+            throw DiskShelfError.invalidInput("Destination cannot be inside the source folder.")
+        }
+        return destination
+    }
+
+    public static func destinationPath(folder: String, filename: String) throws -> String {
+        let trimmedFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedFolder: String
+        if trimmedFolder.isEmpty || trimmedFolder == "/" {
+            normalizedFolder = ""
+        } else {
+            guard !trimmedFolder.hasPrefix("/") else {
+                throw DiskShelfError.invalidInput("Destination folder must be a relative path (leave empty for root).")
+            }
+            normalizedFolder = try validateRelativePath(trimmedFolder)
+        }
+        guard !filename.isEmpty else {
+            throw DiskShelfError.invalidInput("Destination filename cannot be empty.")
+        }
+        guard !filename.contains("/") else {
+            throw DiskShelfError.invalidInput("Destination filename cannot contain '/'.")
+        }
+        guard filename != "." && filename != ".." else {
+            throw DiskShelfError.invalidInput("Destination filename is invalid.")
+        }
+        let combined = normalizedFolder.isEmpty ? filename : normalizedFolder + "/" + filename
+        return try validateRelativePath(combined)
+    }
+
+    public static func parentFolder(of relativePath: String) -> String {
+        guard let slash = relativePath.lastIndex(of: "/") else { return "" }
+        return String(relativePath[..<slash])
+    }
+
+    /// Returns desiredPath if free; otherwise inserts " 2", " 3", … before the final extension.
+    /// Never overwrites: the caller's exists closure must check live existence.
+    public static func uniqueDestinationPath(for desiredPath: String, exists: (String) throws -> Bool) rethrows -> String {
+        if try !exists(desiredPath) { return desiredPath }
+        let directory: String
+        let fileName: String
+        if let slash = desiredPath.lastIndex(of: "/") {
+            directory = String(desiredPath[..<slash])
+            fileName = String(desiredPath[desiredPath.index(after: slash)...])
+        } else {
+            directory = ""
+            fileName = desiredPath
+        }
+        let base: String
+        let ext: String
+        if let dot = fileName.lastIndex(of: "."), dot != fileName.startIndex {
+            base = String(fileName[..<dot])
+            ext = String(fileName[dot...])
+        } else {
+            base = fileName
+            ext = ""
+        }
+        var number = 2
+        while true {
+            let candidateName = "\(base) \(number)\(ext)"
+            let candidate = directory.isEmpty ? candidateName : directory + "/" + candidateName
+            if try !exists(candidate) { return candidate }
+            number += 1
+        }
     }
 
     public static func endpointPathIsInside(_ child: String, of parent: String) -> Bool {
@@ -90,28 +166,52 @@ public enum ActionFingerprintVerifier {
 public struct ScheduledActionEvaluation: Equatable, Sendable {
     public var action: ScheduledAction
     public var isMissingSource: Bool
+    public var isMissingDestinationParent: Bool
 
-    public init(action: ScheduledAction, isMissingSource: Bool) {
+    public init(action: ScheduledAction, isMissingSource: Bool, isMissingDestinationParent: Bool = false) {
         self.action = action
         self.isMissingSource = isMissingSource
+        self.isMissingDestinationParent = isMissingDestinationParent
+    }
+
+    public var canRunAnyway: Bool {
+        !isMissingSource && !isMissingDestinationParent && action.status == .conflict
     }
 }
 
-/// Re-evaluates a pending/conflict action during checks/refresh.
+/// Re-evaluates a pending/conflict action during checks/refresh and immediately before execution.
 /// Conflict is not sticky: if the live item matches again it returns to pending.
+/// Offline required Volumes stay pending (not conflicts). Missing source or destination parent
+/// conflicts can never be overridden; metadata mismatches can be overridden with overrideConflict.
 public enum ScheduledActionEvaluator {
     public static func evaluate(
         action: ScheduledAction,
         availability: VolumeAvailability,
         live: BackendMetadata?,
-        volumeKind: VolumeKind
+        volumeKind: VolumeKind,
+        destinationAvailability: VolumeAvailability? = nil,
+        destinationParentLive: BackendMetadata? = nil,
+        overrideConflict: Bool = false
     ) -> ScheduledActionEvaluation {
         var revised = action
-        guard availability == .online else {
+        let destinationAvailabilityResolved: VolumeAvailability
+        if action.kind == .move {
+            if let destinationAvailability {
+                destinationAvailabilityResolved = destinationAvailability
+            } else if action.destinationVolumeID == nil || action.destinationVolumeID == action.sourceVolumeID {
+                destinationAvailabilityResolved = availability
+            } else {
+                destinationAvailabilityResolved = .offline(reason: "Destination Volume availability unknown")
+            }
+        } else {
+            destinationAvailabilityResolved = .online
+        }
+
+        guard availability == .online, destinationAvailabilityResolved == .online else {
             revised.status = .pending
             revised.errorMessage = nil
             revised.completedAt = nil
-            return ScheduledActionEvaluation(action: revised, isMissingSource: false)
+            return ScheduledActionEvaluation(action: revised, isMissingSource: false, isMissingDestinationParent: false)
         }
 
         let verification = ActionFingerprintVerifier.verify(
@@ -123,17 +223,47 @@ public enum ScheduledActionEvaluator {
             revised.status = .conflict
             revised.errorMessage = ScheduledActionRules.missingSourceMessage
             revised.completedAt = nil
-            return ScheduledActionEvaluation(action: revised, isMissingSource: true)
+            return ScheduledActionEvaluation(action: revised, isMissingSource: true, isMissingDestinationParent: false)
         }
-        if !verification.isMatch {
+
+        var reasons: [String] = []
+        if !verification.isMatch && !overrideConflict {
+            reasons.append(contentsOf: verification.reasons)
+        }
+
+        var isMissingDestinationParent = false
+        if action.kind == .move {
+            if let destinationRelativePath = action.destinationRelativePath,
+               (try? ScheduledActionRules.validateRelativePath(destinationRelativePath)) != nil {
+                let parent = ScheduledActionRules.parentFolder(of: destinationRelativePath)
+                if let destinationParentLive {
+                    if destinationParentLive.entryType != .folder {
+                        isMissingDestinationParent = true
+                        reasons.append("Destination parent is not a folder: /\(parent)")
+                    }
+                } else {
+                    isMissingDestinationParent = true
+                    reasons.append(ScheduledActionRules.missingDestinationParentMessage(folder: parent))
+                }
+            } else {
+                isMissingDestinationParent = true
+                reasons.append("Destination path is missing or invalid.")
+            }
+        }
+
+        if !reasons.isEmpty {
             revised.status = .conflict
-            revised.errorMessage = "Conflict: " + verification.reasons.joined(separator: "; ")
+            revised.errorMessage = "Conflict: " + reasons.joined(separator: "; ")
             revised.completedAt = nil
-            return ScheduledActionEvaluation(action: revised, isMissingSource: false)
+            return ScheduledActionEvaluation(
+                action: revised,
+                isMissingSource: false,
+                isMissingDestinationParent: isMissingDestinationParent
+            )
         }
         revised.status = .pending
         revised.errorMessage = nil
         revised.completedAt = nil
-        return ScheduledActionEvaluation(action: revised, isMissingSource: false)
+        return ScheduledActionEvaluation(action: revised, isMissingSource: false, isMissingDestinationParent: false)
     }
 }

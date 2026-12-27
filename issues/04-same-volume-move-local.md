@@ -4,11 +4,11 @@
 
 **Blocked by:** 03.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Schedule Move opens from browser context menu and Inspector for local/removable entries and offers destination folder picker plus filename and optional Not-before.
-- [ ] Validation rejects invalid relative paths, same source/destination, and destinations inside the source path.
-- [ ] Approve/execution reuses fingerprint verification, Conflict/Run Anyway, online checks, and Not-before gating.
-- [ ] Same-Volume move handles files, folders, and symlinks and auto-renames colliding destinations (`name 2.ext`, `Photos 2`, etc.).
-- [ ] Resolved destination path is recorded in history; affected Volume is rescanned.
-- [ ] Tests cover validation, move/rename, auto-rename variants, conflicts, execution status, and rescan reporting.
+- [x] Schedule Move opens from browser context menu and Inspector for local/removable entries and offers destination folder picker plus filename and optional Not-before.
+- [x] Validation rejects invalid relative paths, same source/destination, and destinations inside the source path.
+- [x] Approve/execution reuses fingerprint verification, Conflict/Run Anyway, online checks, and Not-before gating.
+- [x] Same-Volume move handles files, folders, and symlinks and auto-renames colliding destinations (`name 2.ext`, `Photos 2`, etc.).
+- [x] Resolved destination path is recorded in history; affected Volume is rescanned.
+- [x] Tests cover validation, move/rename, auto-rename variants, conflicts, execution status, and rescan reporting.

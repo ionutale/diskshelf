@@ -105,7 +105,7 @@ public enum LocalScanner {
             }()
             let groupName: String? = {
                 if let cached = groupNames[gid] { return cached }
-                let name = groupName(for: gid)
+                let name = LocalScanner.groupName(for: gid)
                 if let name { groupNames[gid] = name }
                 return name
             }()

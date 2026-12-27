@@ -11,6 +11,7 @@ public enum DiskShelfError: Error, LocalizedError, Sendable, Equatable {
     case scan(String)
     case export(String)
     case fileOperation(String)
+    case unavailable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +25,7 @@ public enum DiskShelfError: Error, LocalizedError, Sendable, Equatable {
         case .scan(let detail): return "Scan error: \(detail)"
         case .export(let detail): return "Export error: \(detail)"
         case .fileOperation(let detail): return detail
+        case .unavailable(let detail): return detail
         }
     }
 }

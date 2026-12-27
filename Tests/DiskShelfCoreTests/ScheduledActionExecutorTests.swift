@@ -464,6 +464,54 @@ final class ScheduledActionExecutorTests: XCTestCase {
             // expected
         }
     }
+
+    func testOfflineSourceBlocksExecutionAndLeavesActionPending() async throws {
+        let dbDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dbDir) }
+        let missingEndpoint = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiskShelfOffline-\(UUID().uuidString)")
+            .path
+        let store = try makeStore(in: dbDir)
+        let volume = try await store.insertVolume(Volume(
+            kind: .removable,
+            name: "Offline USB",
+            identityKey: "local:00000000-0000-0000-0000-000000000000:",
+            endpoint: missingEndpoint
+        ))
+        let action = try await store.insertScheduledAction(ScheduledAction(
+            kind: .delete,
+            sourceVolumeID: volume.id,
+            sourceRelativePath: "file.txt",
+            fingerprint: ActionFingerprint(entryType: .file, logicalSize: 10, name: "file.txt")
+        ))
+
+        let offlineChecker = VolumeAvailabilityChecker(mountedVolumes: { [] })
+        let factory: ScheduledActionExecutor.BackendFactory = { _ in
+            throw DiskShelfError.fileOperation("Backend must not be opened while offline")
+        }
+        do {
+            _ = try await ScheduledActionExecutor.execute(
+                actionID: action.id,
+                store: store,
+                availabilityChecker: offlineChecker,
+                backendFactory: factory
+            )
+            XCTFail("Expected offline rejection")
+        } catch let error as DiskShelfError {
+            guard case .unavailable(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("offline"), message)
+            XCTAssertTrue(message.contains("Offline USB"), message)
+        }
+
+        let stored = try await store.scheduledAction(id: action.id)
+        XCTAssertEqual(stored?.status, .pending)
+        XCTAssertNil(stored?.startedAt)
+        XCTAssertNil(stored?.approvedAt)
+        XCTAssertNil(stored?.completedAt)
+        XCTAssertNil(stored?.errorMessage)
+    }
 }
 
 private final class FailingDeleteBackend: FileOperationBackend, @unchecked Sendable {

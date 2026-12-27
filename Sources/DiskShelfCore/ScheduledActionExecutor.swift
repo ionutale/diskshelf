@@ -18,6 +18,7 @@ public enum ScheduledActionExecutor {
         overrideConflict: Bool = false,
         at date: Date = Date(),
         store: LibraryStore,
+        availabilityChecker: VolumeAvailabilityChecker = VolumeAvailabilityChecker(),
         backendFactory: BackendFactory
     ) async throws -> ActionExecutionResult {
         guard var action = try await store.scheduledAction(id: actionID) else {
@@ -37,6 +38,13 @@ public enum ScheduledActionExecutor {
             throw DiskShelfError.notFound("Volume \(action.sourceVolumeID)")
         }
         let normalizedPath = try ScheduledActionRules.validateRelativePath(action.sourceRelativePath)
+
+        let sourceAvailability = availabilityChecker.check(volume)
+        guard sourceAvailability == .online else {
+            throw DiskShelfError.unavailable(
+                "Source Volume “\(volume.name)” is offline — \(sourceAvailability.offlineReason ?? "unavailable")"
+            )
+        }
 
         let backend: any FileOperationBackend
         do {

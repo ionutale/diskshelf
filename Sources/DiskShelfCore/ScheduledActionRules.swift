@@ -86,3 +86,54 @@ public enum ActionFingerprintVerifier {
         return ActionVerificationResult(isMatch: reasons.isEmpty, isMissing: false, reasons: reasons)
     }
 }
+
+public struct ScheduledActionEvaluation: Equatable, Sendable {
+    public var action: ScheduledAction
+    public var isMissingSource: Bool
+
+    public init(action: ScheduledAction, isMissingSource: Bool) {
+        self.action = action
+        self.isMissingSource = isMissingSource
+    }
+}
+
+/// Re-evaluates a pending/conflict action during checks/refresh.
+/// Conflict is not sticky: if the live item matches again it returns to pending.
+public enum ScheduledActionEvaluator {
+    public static func evaluate(
+        action: ScheduledAction,
+        availability: VolumeAvailability,
+        live: BackendMetadata?,
+        volumeKind: VolumeKind
+    ) -> ScheduledActionEvaluation {
+        var revised = action
+        guard availability == .online else {
+            revised.status = .pending
+            revised.errorMessage = nil
+            revised.completedAt = nil
+            return ScheduledActionEvaluation(action: revised, isMissingSource: false)
+        }
+
+        let verification = ActionFingerprintVerifier.verify(
+            recorded: action.fingerprint,
+            live: live,
+            volumeKind: volumeKind
+        )
+        if verification.isMissing {
+            revised.status = .conflict
+            revised.errorMessage = ScheduledActionRules.missingSourceMessage
+            revised.completedAt = nil
+            return ScheduledActionEvaluation(action: revised, isMissingSource: true)
+        }
+        if !verification.isMatch {
+            revised.status = .conflict
+            revised.errorMessage = "Conflict: " + verification.reasons.joined(separator: "; ")
+            revised.completedAt = nil
+            return ScheduledActionEvaluation(action: revised, isMissingSource: false)
+        }
+        revised.status = .pending
+        revised.errorMessage = nil
+        revised.completedAt = nil
+        return ScheduledActionEvaluation(action: revised, isMissingSource: false)
+    }
+}

@@ -140,6 +140,8 @@ final class AppModel: ObservableObject {
     @Published var showingScheduledActions: Bool = false
     @Published var scheduledActionInFlightIDs: Set<Int64> = []
     @Published var missingScheduledActionIDs: Set<Int64> = []
+    @Published var volumeAvailability: [Int64: VolumeAvailability] = [:]
+    @Published var isCheckingScheduledActionSources: Bool = false
 
     private var scanQueue: [Volume] = []
     private var activeScanControl: ScanControl?
@@ -910,53 +912,137 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Re-checks pending/conflict actions against live local/removable sources.
-    /// Metadata mismatches become Conflict; if the live entry matches again the action returns to Pending.
+    func refreshScheduledActions() async {
+        do {
+            scheduledActions = try await store.scheduledActions()
+        } catch {
+            report(error)
+            return
+        }
+        await refreshScheduledActionAvailability()
+    }
+
+    /// Checks all local/removable Volumes referenced by pending/conflict actions off the main thread.
+    func refreshScheduledActionAvailability() async {
+        let volumesToCheck = relevantScheduledActionVolumes()
+        guard !volumesToCheck.isEmpty else {
+            await refreshScheduledActionChecks()
+            return
+        }
+        isCheckingScheduledActionSources = true
+        for volume in volumesToCheck {
+            volumeAvailability[volume.id] = .checking
+        }
+        let checker = VolumeAvailabilityChecker()
+        let results = await checker.checkAll(volumesToCheck)
+        var updated = volumeAvailability
+        for (id, availability) in results {
+            updated[id] = availability
+        }
+        volumeAvailability = updated
+        isCheckingScheduledActionSources = false
+        await refreshScheduledActionChecks()
+    }
+
+    private func relevantScheduledActionVolumes() -> [Volume] {
+        var ids = Set<Int64>()
+        for action in pendingScheduledActions {
+            for id in requiredVolumeIDs(for: action) {
+                ids.insert(id)
+            }
+        }
+        return volumes.filter { ids.contains($0.id) && ($0.kind == .folder || $0.kind == .removable) }
+    }
+
+    func requiredVolumeIDs(for action: ScheduledAction) -> [Int64] {
+        var ids = [action.sourceVolumeID]
+        if action.kind == .move, let destination = action.destinationVolumeID, destination != action.sourceVolumeID {
+            ids.append(destination)
+        }
+        return ids
+    }
+
+    func areRequiredVolumesOnline(for action: ScheduledAction) -> Bool {
+        let ids = requiredVolumeIDs(for: action)
+        guard !ids.isEmpty else { return false }
+        return ids.allSatisfy { volumeAvailability[$0] == .online }
+    }
+
+    func isScheduledActionDue(_ action: ScheduledAction, now: Date = Date()) -> Bool {
+        guard let notBefore = action.notBefore else { return true }
+        return now >= notBefore
+    }
+
+    func canApproveScheduledAction(_ action: ScheduledAction, overrideConflict: Bool = false, now: Date = Date()) -> Bool {
+        guard isScheduledActionDue(action, now: now) else { return false }
+        guard areRequiredVolumesOnline(for: action) else { return false }
+        if overrideConflict {
+            return action.status == .conflict && !missingScheduledActionIDs.contains(action.id)
+        }
+        return action.status == .pending
+    }
+
+    /// Re-checks pending/conflict actions against live local/removable sources and availability.
+    /// Metadata mismatches become Conflict; matching entries return to Pending; offline Volumes stay Pending.
     func refreshScheduledActionChecks() async {
+        let checker = VolumeAvailabilityChecker()
+        var localAvailability: [Int64: VolumeAvailability] = [:]
         var missing: Set<Int64> = []
         var changed: [ScheduledAction] = []
         for action in scheduledActions where action.status == .pending || action.status == .conflict {
             guard let volume = volume(id: action.sourceVolumeID),
                   volume.kind == .folder || volume.kind == .removable else { continue }
+            let availability: VolumeAvailability
+            if let cached = localAvailability[volume.id] {
+                availability = cached
+            } else {
+                availability = checker.check(volume)
+                localAvailability[volume.id] = availability
+            }
             guard let normalizedPath = try? ScheduledActionRules.validateRelativePath(action.sourceRelativePath) else {
                 missing.insert(action.id)
-                continue
-            }
-            let backend = MountedFileBackend(rootURL: URL(fileURLWithPath: volume.endpoint))
-            let metadata: BackendMetadata?
-            do {
-                metadata = try backend.metadata(at: normalizedPath)
-            } catch {
-                metadata = nil
-            }
-            let verification = ActionFingerprintVerifier.verify(
-                recorded: action.fingerprint,
-                live: metadata,
-                volumeKind: volume.kind
-            )
-            var revised = action
-            if verification.isMissing {
-                missing.insert(action.id)
+                var revised = action
                 revised.status = .conflict
                 revised.errorMessage = ScheduledActionRules.missingSourceMessage
                 revised.completedAt = nil
-            } else if !verification.isMatch {
-                revised.status = .conflict
-                revised.errorMessage = "Conflict: " + verification.reasons.joined(separator: "; ")
-                revised.completedAt = nil
-            } else {
-                revised.status = .pending
-                revised.errorMessage = nil
-                revised.completedAt = nil
+                if revised != action {
+                    do {
+                        try await store.updateScheduledAction(revised)
+                        changed.append(revised)
+                    } catch {
+                        report(error)
+                    }
+                }
+                continue
             }
-            if revised != action {
+            var live: BackendMetadata?
+            if availability == .online, let rootURL = checker.resolveLocalRoot(for: volume) {
+                live = try? MountedFileBackend(rootURL: rootURL).metadata(at: normalizedPath)
+            }
+            let evaluation = ScheduledActionEvaluator.evaluate(
+                action: action,
+                availability: availability,
+                live: live,
+                volumeKind: volume.kind
+            )
+            if evaluation.isMissingSource {
+                missing.insert(action.id)
+            }
+            if evaluation.action != action {
                 do {
-                    try await store.updateScheduledAction(revised)
-                    changed.append(revised)
+                    try await store.updateScheduledAction(evaluation.action)
+                    changed.append(evaluation.action)
                 } catch {
                     report(error)
                 }
             }
+        }
+        if !localAvailability.isEmpty {
+            var merged = volumeAvailability
+            for (id, availability) in localAvailability {
+                merged[id] = availability
+            }
+            volumeAvailability = merged
         }
         missingScheduledActionIDs = missing
         if !changed.isEmpty {
@@ -975,7 +1061,7 @@ final class AppModel: ObservableObject {
         selectedEntryVolumeID = nil
         selectedEntryTags = []
         noteDraft = ""
-        Task { await reloadScheduledActions() }
+        Task { await refreshScheduledActions() }
     }
 
     func presentScheduleDelete(entry: Entry, volumeID: Int64) {
@@ -995,7 +1081,7 @@ final class AppModel: ObservableObject {
         sheet = .scheduleDelete(entry: entry, volumeID: volumeID)
     }
 
-    func scheduleDelete(entry: Entry, volume: Volume) async -> Bool {
+    func scheduleDelete(entry: Entry, volume: Volume, notBefore: Date? = nil) async -> Bool {
         guard !entry.relativePath.isEmpty else {
             alertMessage = "The Volume root cannot be scheduled for deletion."
             return false
@@ -1017,6 +1103,7 @@ final class AppModel: ObservableObject {
             sourceSnapshotScannedAt: snapshotDate,
             fingerprint: ActionFingerprint(entry: entry),
             createdAt: Date(),
+            notBefore: notBefore,
             status: .pending
         )
         do {

@@ -146,16 +146,26 @@ public final class MountedFileBackend: FileOperationBackend, @unchecked Sendable
 public struct VolumeBackendFactory: Sendable {
     public let credentialStore: any CredentialStore
     public let mounter: any SMBMounting
+    private let checker: VolumeAvailabilityChecker
 
-    public init(credentialStore: any CredentialStore, mounter: any SMBMounting) {
+    public init(
+        credentialStore: any CredentialStore,
+        mounter: any SMBMounting,
+        mountedVolumes: @escaping VolumeAvailabilityChecker.MountedVolumesProvider = { VolumeAvailabilityChecker.systemMountedVolumes() }
+    ) {
         self.credentialStore = credentialStore
         self.mounter = mounter
+        self.checker = VolumeAvailabilityChecker(mountedVolumes: mountedVolumes)
     }
 
     public func makeBackend(for volume: Volume) throws -> any FileOperationBackend {
         switch volume.kind {
         case .folder, .removable:
-            return MountedFileBackend(rootURL: URL(fileURLWithPath: volume.endpoint))
+            let availability = checker.check(volume)
+            guard availability == .online, let rootURL = checker.resolveLocalRoot(for: volume) else {
+                throw DiskShelfError.unavailable(availability.offlineReason ?? "Volume is offline")
+            }
+            return MountedFileBackend(rootURL: rootURL)
         default:
             throw DiskShelfError.unsupported("Scheduled actions for \(volume.kind.displayName) are not available yet.")
         }

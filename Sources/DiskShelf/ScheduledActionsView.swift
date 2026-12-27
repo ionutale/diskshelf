@@ -13,24 +13,7 @@ struct ScheduledActionsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Scheduled Actions")
-                        .font(.title2.weight(.semibold))
-                    Text("Move and Delete actions queued while a Volume is offline. Nothing runs until you approve it.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if model.pendingScheduledActionCount > 0 {
-                    Text("\(model.pendingScheduledActionCount) pending")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                }
-            }
-            .padding(16)
+            header
             Divider()
 
             if model.pendingScheduledActions.isEmpty {
@@ -41,22 +24,25 @@ struct ScheduledActionsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    Section("Pending") {
-                        ForEach(model.pendingScheduledActions) { action in
-                            ScheduledActionRow(
-                                action: action,
-                                onApprove: {
-                                    confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
-                                },
-                                onRunAnyway: {
-                                    confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
-                                }
-                            )
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    List {
+                        Section("Pending") {
+                            ForEach(model.pendingScheduledActions) { action in
+                                ScheduledActionRow(
+                                    action: action,
+                                    now: context.date,
+                                    onApprove: {
+                                        confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
+                                    },
+                                    onRunAnyway: {
+                                        confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
+                                    }
+                                )
+                            }
                         }
                     }
+                    .listStyle(.inset)
                 }
-                .listStyle(.inset)
             }
         }
         .alert(
@@ -81,6 +67,59 @@ struct ScheduledActionsView: View {
         }
     }
 
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Scheduled Actions")
+                        .font(.title2.weight(.semibold))
+                    Text("Move and Delete actions queued while a Volume is offline. Nothing runs until you approve it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if model.pendingScheduledActionCount > 0 {
+                    Text("\(model.pendingScheduledActionCount) pending")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                }
+                Button {
+                    Task { await model.refreshScheduledActions() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(model.isCheckingScheduledActionSources)
+                .help("Check Volume availability and re-verify live sources")
+            }
+            if !relevantVolumes.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(relevantVolumes) { volume in
+                            VolumeAvailabilityChip(
+                                volume: volume,
+                                availability: model.volumeAvailability[volume.id] ?? .checking
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+    }
+
+    private var relevantVolumes: [Volume] {
+        var ids = Set<Int64>()
+        for action in model.pendingScheduledActions {
+            for id in model.requiredVolumeIDs(for: action) {
+                ids.insert(id)
+            }
+        }
+        return model.volumes.filter { ids.contains($0.id) }
+    }
+
     private func confirmationMessage(for request: ActionConfirmationRequest) -> String {
         let action = request.action
         let volumeName = model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
@@ -100,9 +139,49 @@ struct ScheduledActionsView: View {
     }
 }
 
+private struct VolumeAvailabilityChip: View {
+    let volume: Volume
+    let availability: VolumeAvailability
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "externaldrive")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(volume.name)
+                .font(.caption.weight(.semibold))
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(statusColor)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(statusColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+        .help(statusText)
+    }
+
+    private var statusText: String {
+        switch availability {
+        case .checking: return "Checking…"
+        case .online: return "Online"
+        case .offline(let reason): return "Offline — \(reason)"
+        }
+    }
+
+    private var statusColor: Color {
+        switch availability {
+        case .checking: return .orange
+        case .online: return .green
+        case .offline: return .red
+        }
+    }
+}
+
 private struct ScheduledActionRow: View {
     @EnvironmentObject private var model: AppModel
     let action: ScheduledAction
+    let now: Date
     let onApprove: () -> Void
     let onRunAnyway: () -> Void
 
@@ -150,9 +229,14 @@ private struct ScheduledActionRow: View {
                         .help(action.sourceRelativePath)
                 }
                 if let notBefore = action.notBefore {
-                    Text("Not before \(formatDate(notBefore))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                        Text("Not before \(formatDate(notBefore))")
+                        Text(isDue ? "· Due" : "· Not yet due")
+                            .foregroundStyle(isDue ? Color.secondary : Color.orange)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 } else {
                     Text("Created \(formatDate(action.createdAt))")
                         .font(.caption)
@@ -180,6 +264,10 @@ private struct ScheduledActionRow: View {
         .padding(.vertical, 6)
     }
 
+    private var isDue: Bool {
+        model.isScheduledActionDue(action, now: now)
+    }
+
     @ViewBuilder
     private var rowActions: some View {
         HStack(spacing: 8) {
@@ -190,8 +278,8 @@ private struct ScheduledActionRow: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
-                .disabled(model.isScheduledActionSourceMissing(action))
-                .help("Review and permanently delete this item")
+                .disabled(!model.canApproveScheduledAction(action, now: now))
+                .help(approvalHelp)
             } else if action.status == .conflict && !model.isScheduledActionSourceMissing(action) {
                 Button("Run Anyway…") {
                     onRunAnyway()
@@ -199,7 +287,8 @@ private struct ScheduledActionRow: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
-                .help("Override the metadata mismatch after confirmation")
+                .disabled(!model.canApproveScheduledAction(action, overrideConflict: true, now: now))
+                .help(approvalHelp)
             }
             if action.status == .pending || action.status == .conflict {
                 Button("Cancel", role: .destructive) {
@@ -209,6 +298,22 @@ private struct ScheduledActionRow: View {
                 .help("Cancel this scheduled action")
             }
         }
+    }
+
+    private var approvalHelp: String {
+        if let notBefore = action.notBefore, now < notBefore {
+            return "Not due until \(formatDate(notBefore))"
+        }
+        if !model.areRequiredVolumesOnline(for: action) {
+            let names = model.requiredVolumeIDs(for: action).compactMap { model.volume(id: $0)?.name }
+            return names.isEmpty ? "Waiting for Volume availability check" : "Required Volume offline: \(names.joined(separator: ", "))"
+        }
+        if model.isScheduledActionSourceMissing(action) {
+            return "Source is missing; cancel this action"
+        }
+        return action.status == .conflict
+            ? "Override the metadata mismatch after confirmation"
+            : "Review and permanently delete this item"
     }
 
     private var volumeName: String {

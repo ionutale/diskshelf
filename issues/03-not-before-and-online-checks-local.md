@@ -4,11 +4,11 @@
 
 **Blocked by:** 02.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Delete scheduling sheet has an optional Not-before toggle with date/time picker.
-- [ ] Pending rows show Not-before state; Approve stays disabled until the time passes.
-- [ ] Opening Scheduled Actions and clicking Refresh checks local/removable availability and shows Online or Offline reason per Volume.
-- [ ] Approve stays disabled while the source is offline; online checks do not block the main UI.
-- [ ] Executor rejects early approval attempts and updates action state correctly.
-- [ ] Tests cover Not-before gating, availability resolution for present/missing folders and removals, and Refresh state changes.
+- [x] Delete scheduling sheet has an optional Not-before toggle with date/time picker.
+- [x] Pending rows show Not-before state; Approve stays disabled until the time passes.
+- [x] Opening Scheduled Actions and clicking Refresh checks local/removable availability and shows Online or Offline reason per Volume.
+- [x] Approve stays disabled while the source is offline; online checks do not block the main UI.
+- [x] Executor rejects early approval attempts and updates action state correctly.
+- [x] Tests cover Not-before gating, availability resolution for present/missing folders and removals, and Refresh state changes.

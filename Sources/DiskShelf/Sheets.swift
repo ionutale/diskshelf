@@ -581,6 +581,8 @@ struct ScheduleDeleteView: View {
     let entry: Entry
     let volumeID: Int64
     @State private var isSubmitting = false
+    @State private var hasNotBefore = false
+    @State private var notBeforeDate = Date().addingTimeInterval(3600)
 
     private var volume: Volume? {
         model.volume(id: volumeID)
@@ -610,6 +612,27 @@ struct ScheduleDeleteView: View {
                     }
                 }
 
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(isOn: $hasNotBefore) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Not before")
+                                .font(.headline)
+                            Text("Optional. Approval stays disabled until this date and time has passed. It never runs automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if hasNotBefore {
+                        DatePicker(
+                            "Date and time",
+                            selection: $notBeforeDate,
+                            in: Date()...,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
+                        .datePickerStyle(.compact)
+                    }
+                }
+
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
@@ -635,7 +658,11 @@ struct ScheduleDeleteView: View {
                     guard let volume else { return }
                     isSubmitting = true
                     Task {
-                        let ok = await model.scheduleDelete(entry: entry, volume: volume)
+                        let ok = await model.scheduleDelete(
+                            entry: entry,
+                            volume: volume,
+                            notBefore: hasNotBefore ? notBeforeDate : nil
+                        )
                         isSubmitting = false
                         if ok { dismiss() }
                     }

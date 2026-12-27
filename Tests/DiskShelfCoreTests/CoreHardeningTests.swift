@@ -543,3 +543,64 @@ final class ExecutorHardeningTests: IsolatedTestCase {
         XCTAssertNil(stored.approvedAt)
     }
 }
+
+final class SMBDiscoveryHardeningTests: IsolatedTestCase {
+    func testServerAddressParsesFinderStyleInputs() throws {
+        let bare = try SMBServerAddress.parse("192.168.1.14")
+        XCTAssertEqual(bare.host, "192.168.1.14")
+        XCTAssertNil(bare.share)
+        XCTAssertNil(bare.username)
+
+        let urlOnly = try SMBServerAddress.parse("smb://192.168.1.14/")
+        XCTAssertEqual(urlOnly.host, "192.168.1.14")
+        XCTAssertNil(urlOnly.share)
+
+        let userAndShare = try SMBServerAddress.parse("smb://ionutale@192.168.1.14/AirPort%20Disk")
+        XCTAssertEqual(userAndShare.host, "192.168.1.14")
+        XCTAssertEqual(userAndShare.share, "AirPort Disk")
+        XCTAssertEqual(userAndShare.username, "ionutale")
+
+        let shareWithSubpath = try SMBServerAddress.parse("smb://host/Media/2026/photos")
+        XCTAssertEqual(shareWithSubpath.host, "host")
+        XCTAssertEqual(shareWithSubpath.share, "Media")
+
+        let ipv6 = try SMBServerAddress.parse("smb://[fe80::1]/Shared%20Docs")
+        XCTAssertEqual(ipv6.host, "fe80::1")
+        XCTAssertEqual(ipv6.share, "Shared Docs")
+
+        let guest = try SMBServerAddress.parse("smb://guest@host/share")
+        XCTAssertNil(guest.username)
+
+        XCTAssertThrowsError(try SMBServerAddress.parse(""))
+        XCTAssertThrowsError(try SMBServerAddress.parse("smb://"))
+        XCTAssertThrowsError(try SMBServerAddress.parse("smb://host:22/share"))
+        XCTAssertThrowsError(try SMBServerAddress.parse("http://host/share"))
+        XCTAssertThrowsError(try SMBServerAddress.parse("smb://host/bad%2Fshare"))
+        XCTAssertThrowsError(try SMBServerAddress.parse("smb://host/.."))
+    }
+
+    func testMountedSMBShareParsesRemountingURLAndFiltersByHost() throws {
+        let url = try XCTUnwrap(URL(string: "smb://ionutale@192.168.1.14/AirPort%20Disk"))
+        let share = try XCTUnwrap(MountedSMBShare(remountingURL: url))
+        XCTAssertEqual(share.host, "192.168.1.14")
+        XCTAssertEqual(share.share, "AirPort Disk")
+        XCTAssertEqual(share.username, "ionutale")
+
+        let guestURL = try XCTUnwrap(URL(string: "smb://guest@NAS/Public"))
+        let guestShare = try XCTUnwrap(MountedSMBShare(remountingURL: guestURL))
+        XCTAssertNil(guestShare.username)
+        XCTAssertEqual(guestShare.share, "Public")
+
+        let ipv6URL = try XCTUnwrap(URL(string: "smb://[fe80::1]/Share"))
+        XCTAssertEqual(MountedSMBShare(remountingURL: ipv6URL)?.host, "fe80::1")
+
+        let otherURL = try XCTUnwrap(URL(string: "afp://host/Share"))
+        XCTAssertNil(MountedSMBShare(remountingURL: otherURL))
+        XCTAssertNil(MountedSMBShare(remountingURL: URL(string: "smb://host/")!))
+
+        let shares = [share, guestShare]
+        XCTAssertEqual(SMBMountedShares.matching(host: "192.168.1.14", in: shares), [share])
+        XCTAssertEqual(SMBMountedShares.matching(host: "nas", in: shares), [guestShare])
+        XCTAssertTrue(SMBMountedShares.matching(host: "missing", in: shares).isEmpty)
+    }
+}

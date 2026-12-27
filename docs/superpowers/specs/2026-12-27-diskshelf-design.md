@@ -202,6 +202,10 @@ Compares two Snapshots of the same Volume:
     editor; works for Tombstones.
 - Scan progress sheet/status bar with cancel; queued scan indication.
 - Sheets for Add SMB, Add FTP/FTPS, Duplicate Finder, Snapshot Diff.
+- Add SMB uses a Finder-like single server-address field with optional mounted-share
+  prefill from Finder (host/share/username); Share and Display Name live under
+  collapsed Advanced Options. Add FTP/FTPS keeps Server, Username, Password primary
+  with protocol, port, root path, and display name under Advanced Options.
 - Native macOS materials, SF Symbols, semantic colors, dark mode, keyboard
   shortcuts (Search, Scan, Export, Back).
 - No shadows on text.

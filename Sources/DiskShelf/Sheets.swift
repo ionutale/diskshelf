@@ -4,50 +4,267 @@ import DiskShelfCore
 struct AddSMBView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @State private var host = ""
-    @State private var share = ""
-    @State private var username = ""
+    @State private var serverAddress: String
+    @State private var username: String
     @State private var password = ""
+    @State private var share: String
     @State private var name = ""
     @State private var isSubmitting = false
+    @State private var showAdvanced = false
+    @State private var mountedShares: [MountedSMBShare]
+    @State private var autoDetectedShare: String?
+    @State private var autoDetectedUsername: String?
+
+    init() {
+        let mounted = SMBMountedShares.current()
+        let preferred = mounted.first
+        _mountedShares = State(initialValue: mounted)
+        _serverAddress = State(initialValue: preferred.map { "smb://\($0.host)/" } ?? "")
+        _username = State(initialValue: preferred?.username ?? "")
+        _share = State(initialValue: preferred?.share ?? "")
+        _autoDetectedShare = State(initialValue: preferred?.share)
+        _autoDetectedUsername = State(initialValue: preferred?.username)
+    }
+
+    private var trimmedServer: String {
+        serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var parsedAddress: SMBServerAddress? {
+        try? SMBServerAddress.parse(serverAddress)
+    }
+
+    private var matchingMountedShares: [MountedSMBShare] {
+        guard let host = parsedAddress?.host else { return [] }
+        return SMBMountedShares.matching(host: host, in: mountedShares)
+    }
+
+    private var resolvedShare: String {
+        let typed = share.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty { return typed }
+        if let detected = matchingMountedShares.first?.share { return detected }
+        if let parsed = try? SMBServerAddress.parse(serverAddress), let parsedShare = parsed.share {
+            return parsedShare
+        }
+        return ""
+    }
+
+    private var validationMessage: String? {
+        guard !trimmedServer.isEmpty else { return nil }
+        do {
+            let address = try SMBServerAddress.parse(serverAddress)
+            let finalShare = resolvedShare
+            if finalShare.isEmpty {
+                return "Enter the share name in Advanced Options, or include it in the address (smb://server/share)."
+            }
+            _ = try SMBTarget(host: address.host, share: finalShare)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Add SMB Share")
-                    .font(.title3.weight(.semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Add SMB Share")
+                        .font(.title3.weight(.semibold))
+                    Text("Connect to a NAS, Mac, or AirPort Time Capsule.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(16)
             Divider()
-            Form {
-                TextField("Host", text: $host, prompt: Text("nas.local or 192.168.1.10"))
-                TextField("Share", text: $share, prompt: Text("Media"))
-                TextField("Username", text: $username, prompt: Text("Optional (guest/registered user)"))
-                SecureField("Password", text: $password, prompt: Text("Stored in macOS Keychain"))
-                TextField("Display Name", text: $name, prompt: Text("Optional; defaults to share name"))
+
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Server")
+                        .font(.headline)
+                    TextField("smb://192.168.1.14/", text: $serverAddress)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 14))
+                        .onChange(of: serverAddress) { _, newValue in
+                            handleServerChange(newValue)
+                        }
+                    Text("Enter an IP address or paste a Finder address such as smb://192.168.1.14/ or smb://server/share.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if parsedAddress != nil, !resolvedShare.isEmpty {
+                        Label(
+                            autoDetectedShare == resolvedShare
+                                ? "Using mounted share “\(resolvedShare)” from Finder"
+                                : "Share “\(resolvedShare)”",
+                            systemImage: autoDetectedShare == resolvedShare ? "checkmark.circle.fill" : "folder"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(autoDetectedShare == resolvedShare ? Color.green : Color.secondary)
+                    }
+                    if matchingMountedShares.count > 1 {
+                        Picker("Mounted share", selection: Binding(
+                            get: { resolvedShare },
+                            set: { value in
+                                share = value
+                                autoDetectedShare = value
+                            }
+                        )) {
+                            ForEach(matchingMountedShares) { mounted in
+                                Text(mounted.share).tag(mounted.share)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Username")
+                            .font(.headline)
+                        TextField("Optional for guest", text: $username)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Password")
+                            .font(.headline)
+                        SecureField("Stored in Keychain", text: $password)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+                Text("Leave Username blank for guest access. For a Time Capsule, use the AirPort disk username and password.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                DisclosureGroup(isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Share")
+                                .font(.subheadline.weight(.medium))
+                            TextField("Share name, e.g. AirPort Disk", text: $share)
+                                .textFieldStyle(.roundedBorder)
+                            if !matchingMountedShares.isEmpty {
+                                Menu("Use a mounted share") {
+                                    ForEach(matchingMountedShares) { mounted in
+                                        Button(mounted.share) {
+                                            share = mounted.share
+                                            autoDetectedShare = mounted.share
+                                            if let user = mounted.username,
+                                               username.isEmpty || username == autoDetectedUsername {
+                                                username = user
+                                                autoDetectedUsername = user
+                                            }
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Display Name")
+                                .font(.subheadline.weight(.medium))
+                            TextField("Optional; defaults to share name", text: $name)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    Label("Advanced Options", systemImage: "gearshape")
+                        .font(.callout.weight(.medium))
+                }
+
+                if let validationMessage {
+                    Label(validationMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
-            .formStyle(.grouped)
-            .frame(width: 480)
+            .padding(20)
+            .frame(width: 500)
+
             Divider()
-            HStack {
-                Text("DiskShelf mounts the SMB share with macOS NetFS and unmounts it after the Scan.")
+            HStack(spacing: 10) {
+                Text("Stored in macOS Keychain.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Save & Scan") {
-                    isSubmitting = true
-                    Task {
-                        let ok = await model.addSMBShare(host: host, share: share, username: username, password: password, name: name)
-                        isSubmitting = false
-                        if ok { dismiss() }
-                    }
+                    submit()
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(host.trimmingCharacters(in: .whitespaces).isEmpty || share.trimmingCharacters(in: .whitespaces).isEmpty || isSubmitting)
+                .disabled(isSubmitting || trimmedServer.isEmpty || validationMessage != nil)
             }
             .padding(16)
+        }
+    }
+
+    private func handleServerChange(_ newValue: String) {
+        let parsed = try? SMBServerAddress.parse(newValue)
+        let matches = parsed.map { SMBMountedShares.matching(host: $0.host, in: mountedShares) } ?? []
+        let previousAutoShare = autoDetectedShare
+        let previousAutoUser = autoDetectedUsername
+
+        if let parsedShare = parsed?.share {
+            if share.isEmpty || share == previousAutoShare {
+                share = parsedShare
+            }
+            autoDetectedShare = nil
+        } else if !matches.isEmpty {
+            if matches.contains(where: { $0.share == share }) {
+                autoDetectedShare = share
+            } else if share.isEmpty || share == previousAutoShare {
+                share = matches[0].share
+                autoDetectedShare = matches[0].share
+            } else {
+                autoDetectedShare = nil
+            }
+        } else {
+            if let previousAutoShare, share == previousAutoShare {
+                share = ""
+            }
+            autoDetectedShare = nil
+        }
+
+        let detectedUser = parsed?.username ?? matches.first?.username
+        if let detectedUser {
+            if username.isEmpty || username == previousAutoUser {
+                username = detectedUser
+                autoDetectedUsername = detectedUser
+            }
+        } else if let previousAutoUser, username == previousAutoUser {
+            username = ""
+            autoDetectedUsername = nil
+        }
+
+        if parsed != nil, parsed?.share == nil, matches.isEmpty, resolvedShare.isEmpty {
+            showAdvanced = true
+        }
+    }
+
+    private func submit() {
+        guard let address = try? SMBServerAddress.parse(serverAddress) else { return }
+        let finalShare = resolvedShare
+        guard !finalShare.isEmpty else {
+            showAdvanced = true
+            return
+        }
+        let finalUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        isSubmitting = true
+        Task {
+            let ok = await model.addSMBShare(
+                host: address.host,
+                share: finalShare,
+                username: finalUsername,
+                password: password,
+                name: finalName
+            )
+            isSubmitting = false
+            if ok { dismiss() }
         }
     }
 }
@@ -62,6 +279,7 @@ struct AddFTPView: View {
     @State private var username = "anonymous"
     @State private var password = ""
     @State private var name = ""
+    @State private var showAdvanced = false
     @State private var isSubmitting = false
 
     var body: some View {
@@ -75,22 +293,24 @@ struct AddFTPView: View {
             .padding(16)
             Divider()
             Form {
-                Picker("Protocol", selection: $scheme) {
-                    Text("FTP").tag("ftp")
-                    Text("FTPS (explicit TLS)").tag("ftps")
-                }
-                TextField("Host", text: $host, prompt: Text("ftp.example.com"))
-                TextField("Port", text: $port)
-                TextField("Root Path", text: $rootPath, prompt: Text("/"))
+                TextField("Server", text: $host, prompt: Text("ftp.example.com"))
                 TextField("Username", text: $username, prompt: Text("anonymous"))
                 SecureField("Password", text: $password, prompt: Text("Stored in macOS Keychain"))
-                TextField("Display Name", text: $name, prompt: Text("Optional; defaults to host"))
+                DisclosureGroup("Advanced Options", isExpanded: $showAdvanced) {
+                    Picker("Protocol", selection: $scheme) {
+                        Text("FTP").tag("ftp")
+                        Text("FTPS (explicit TLS)").tag("ftps")
+                    }
+                    TextField("Port", text: $port)
+                    TextField("Root Path", text: $rootPath, prompt: Text("/"))
+                    TextField("Display Name", text: $name, prompt: Text("Optional; defaults to host"))
+                }
             }
             .formStyle(.grouped)
             .frame(width: 480)
             Divider()
             HStack {
-                Text("FTP/FTPS is accessed directly by DiskShelf using system libcurl.")
+                Text("Defaults to FTP on port 21. Open Advanced Options for FTPS, custom port, or root path.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()

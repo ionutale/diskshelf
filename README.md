@@ -9,7 +9,8 @@ search, compare, tag, and export everything later without the source connected.
 - **SQLite catalog** — one Library stores Volumes, immutable Snapshots,
   Entries, tags, notes, and on-demand content hashes
 - **Sources** — local/removable disks, local folders, SMB shares (mounted via
-  macOS NetFS), and FTP/FTPS servers
+  macOS NetFS; enter a Finder-style server address, with mounted Finder shares
+  detected automatically and advanced fields collapsed), and FTP/FTPS servers
 - **Rich metadata** — name, path, type/UTI/MIME, extension, logical and physical
   size, created/modified/accessed/deleted timestamps, permissions, owner/group,
   flags, symlink target, file ID/inode, and volume metadata

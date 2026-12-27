@@ -1232,10 +1232,6 @@ final class AppModel: ObservableObject {
             return false
         }
         do {
-            if destinationVolume.id != sourceVolume.id,
-               Self.isFTPKind(sourceVolume.kind) || Self.isFTPKind(destinationVolume.kind) {
-                throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
-            }
             let destinationRelativePath = try ScheduledActionRules.destinationPath(
                 folder: destinationFolder,
                 filename: destinationFilename
@@ -1250,6 +1246,13 @@ final class AppModel: ObservableObject {
                 if Self.supportsLocalRootResolution(sourceVolume.kind),
                    Self.supportsLocalRootResolution(destinationVolume.kind) {
                     try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
+                        sourceEndpoint: sourceVolume.endpoint,
+                        sourceRelativePath: entry.relativePath,
+                        destinationEndpoint: destinationVolume.endpoint,
+                        destinationRelativePath: destinationRelativePath
+                    )
+                } else if Self.isFTPKind(sourceVolume.kind), Self.isFTPKind(destinationVolume.kind) {
+                    try ScheduledActionRules.validateFTPVolumeOverlap(
                         sourceEndpoint: sourceVolume.endpoint,
                         sourceRelativePath: entry.relativePath,
                         destinationEndpoint: destinationVolume.endpoint,

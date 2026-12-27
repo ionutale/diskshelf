@@ -4,10 +4,10 @@
 
 **Blocked by:** 05, 07.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] libcurl supports streaming download, streaming upload, directory creation, and remote rename/move with cancellation/error reporting.
-- [ ] Cross-Volume moves FTP/FTPS ↔ local/removable/SMB/FTP/FTPS copy through verified temp destination paths and delete source only after success.
-- [ ] Failure cleans temporary destination data and leaves source intact; resolved destination path is recorded.
-- [ ] Symlinks to FTP destinations fail clearly when they cannot be reproduced.
-- [ ] Tests cover all backend combinations with injectable/fake transfer transports, verification mismatch cleanup, and auto-rename.
+- [x] libcurl supports streaming download, streaming upload, directory creation, and remote rename/move with cancellation/error reporting.
+- [x] Cross-Volume moves FTP/FTPS ↔ local/removable/SMB/FTP/FTPS copy through verified temp destination paths and delete source only after success.
+- [x] Failure cleans temporary destination data and leaves source intact; resolved destination path is recorded.
+- [x] Symlinks to FTP destinations fail clearly when they cannot be reproduced.
+- [x] Tests cover all backend combinations with injectable/fake transfer transports, verification mismatch cleanup, and auto-rename.

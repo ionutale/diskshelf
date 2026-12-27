@@ -59,8 +59,15 @@ public enum ScheduledActionExecutor {
 
         if let destinationVolume,
            destinationVolume.id != sourceVolume.id,
-           Self.isFTPKind(sourceVolume.kind) || Self.isFTPKind(destinationVolume.kind) {
-            throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+           Self.isFTPKind(sourceVolume.kind),
+           Self.isFTPKind(destinationVolume.kind),
+           let destinationPath {
+            try ScheduledActionRules.validateFTPVolumeOverlap(
+                sourceEndpoint: sourceVolume.endpoint,
+                sourceRelativePath: sourcePath,
+                destinationEndpoint: destinationVolume.endpoint,
+                destinationRelativePath: destinationPath
+            )
         }
         guard Self.supportsScheduledActions(sourceVolume.kind) else {
             throw DiskShelfError.unsupported("Scheduled actions for \(sourceVolume.kind.displayName) Volumes are not available yet.")

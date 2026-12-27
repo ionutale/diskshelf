@@ -88,14 +88,6 @@ extension FTPClient: FTPActionTransport {
         try performQuote(commands: [try FTPCommandBuilder.makeDirectoryCommand(path: path)])
     }
 
-    public func download(relativePath: String, to localURL: URL) throws {
-        throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
-    }
-
-    public func upload(from localURL: URL, to relativePath: String) throws {
-        throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
-    }
-
     public func sha256(relativePath: String) throws -> String {
         guard let hash = try hashFile(relativePath: relativePath) else {
             throw DiskShelfError.ftp("Unable to hash /\(relativePath)")
@@ -213,13 +205,13 @@ public final class FTPFileBackend: FileOperationBackend, @unchecked Sendable {
     }
 
     public func exportFile(at relativePath: String, to localURL: URL) throws {
-        _ = try validatedPath(relativePath)
-        throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+        let normalized = try validatedPath(relativePath)
+        try transport.download(relativePath: normalized, to: localURL)
     }
 
     public func importFile(from localURL: URL, to relativePath: String) throws {
-        _ = try validatedPath(relativePath)
-        throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+        let normalized = try validatedPath(relativePath)
+        try transport.upload(from: localURL, to: normalized)
     }
 
     public func hashFile(at relativePath: String) throws -> String {

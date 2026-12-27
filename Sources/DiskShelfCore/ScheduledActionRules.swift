@@ -126,6 +126,36 @@ public enum ScheduledActionRules {
         }
     }
 
+    /// Scheduling/execution-time containment check for cross-Volume moves between FTP/FTPS Volumes
+    /// pointing at overlapping remote roots on the same server endpoint.
+    public static func validateFTPVolumeOverlap(
+        sourceEndpoint: String,
+        sourceRelativePath: String,
+        destinationEndpoint: String,
+        destinationRelativePath: String
+    ) throws {
+        guard let source = URLComponents(string: sourceEndpoint),
+              let destination = URLComponents(string: destinationEndpoint),
+              let sourceScheme = source.scheme?.lowercased(),
+              let destinationScheme = destination.scheme?.lowercased(),
+              (sourceScheme == "ftp" || sourceScheme == "ftps"),
+              (destinationScheme == "ftp" || destinationScheme == "ftps"),
+              let sourceHost = source.host?.lowercased(),
+              let destinationHost = destination.host?.lowercased(),
+              !sourceHost.isEmpty,
+              sourceHost == destinationHost,
+              (source.port ?? 21) == (destination.port ?? 21) else {
+            return
+        }
+        let sourceRoot = source.path.isEmpty ? "/" : source.path
+        let destinationRoot = destination.path.isEmpty ? "/" : destination.path
+        let sourcePath = try FTPCommandBuilder.absolutePath(rootPath: sourceRoot, relativePath: sourceRelativePath)
+        let destinationPath = try FTPCommandBuilder.absolutePath(rootPath: destinationRoot, relativePath: destinationRelativePath)
+        if endpointPathIsInside(destinationPath, of: sourcePath) {
+            throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+        }
+    }
+
     public static func endpointPathIsInside(_ child: String, of parent: String) -> Bool {
         let childPath = URL(fileURLWithPath: child).standardizedFileURL.path
         let parentPath = URL(fileURLWithPath: parent).standardizedFileURL.path

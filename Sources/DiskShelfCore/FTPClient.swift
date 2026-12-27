@@ -141,6 +141,78 @@ public struct FTPClient: Sendable {
         }
     }
 
+    private var effectiveCredentials: String {
+        let user = configuration.username.isEmpty ? "anonymous" : configuration.username
+        let password = configuration.password ?? (configuration.username.isEmpty || configuration.username == "anonymous" ? "anonymous@" : "")
+        return "\(user):\(password)"
+    }
+
+    private func transportURL(for url: String) -> String {
+        if configuration.useTLS, url.hasPrefix("ftps://") {
+            // libcurl performs explicit FTPS (STARTTLS) on ftp:// with CURLUSESSL_ALL.
+            return "ftp://" + url.dropFirst("ftps://".count)
+        }
+        return url
+    }
+
+    public func download(relativePath: String, to localURL: URL) throws {
+        guard let handle = ds_curl_easy_init() else {
+            throw DiskShelfError.ftp("Unable to initialize libcurl")
+        }
+        defer { ds_curl_easy_cleanup(handle) }
+        let url = transportURL(for: FTPURLBuilder.url(configuration: configuration, relativePath: relativePath, isDirectory: false))
+        let credentials = effectiveCredentials
+        let code = url.withCString { urlPointer in
+            credentials.withCString { credentialsPointer in
+                localURL.path.withCString { pathPointer in
+                    ds_curl_download_file(
+                        handle,
+                        urlPointer,
+                        credentialsPointer,
+                        configuration.useTLS ? 1 : 0,
+                        30,
+                        0,
+                        pathPointer
+                    )
+                }
+            }
+        }
+        if code.rawValue != 0 {
+            try? FileManager.default.removeItem(at: localURL)
+            throw DiskShelfError.ftp(String(cString: ds_curl_strerror(code)))
+        }
+    }
+
+    public func upload(from localURL: URL, to relativePath: String) throws {
+        guard FileManager.default.fileExists(atPath: localURL.path) else {
+            throw DiskShelfError.ftp("Local file does not exist for upload: \(localURL.path)")
+        }
+        guard let handle = ds_curl_easy_init() else {
+            throw DiskShelfError.ftp("Unable to initialize libcurl")
+        }
+        defer { ds_curl_easy_cleanup(handle) }
+        let url = transportURL(for: FTPURLBuilder.url(configuration: configuration, relativePath: relativePath, isDirectory: false))
+        let credentials = effectiveCredentials
+        let code = url.withCString { urlPointer in
+            credentials.withCString { credentialsPointer in
+                localURL.path.withCString { pathPointer in
+                    ds_curl_upload_file(
+                        handle,
+                        urlPointer,
+                        credentialsPointer,
+                        configuration.useTLS ? 1 : 0,
+                        30,
+                        0,
+                        pathPointer
+                    )
+                }
+            }
+        }
+        if code.rawValue != 0 {
+            throw DiskShelfError.ftp(String(cString: ds_curl_strerror(code)))
+        }
+    }
+
     func performQuote(commands: [String]) throws {
         guard !commands.isEmpty else { return }
         guard let handle = ds_curl_easy_init() else {

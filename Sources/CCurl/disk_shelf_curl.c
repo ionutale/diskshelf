@@ -1,4 +1,6 @@
 #include "include/disk_shelf_curl.h"
+#include <stdio.h>
+#include <sys/stat.h>
 
 void ds_curl_set_url(CURL *handle, const char *url) {
     curl_easy_setopt(handle, CURLOPT_URL, url);
@@ -81,4 +83,38 @@ CURL *ds_curl_easy_init(void) {
 
 void ds_curl_easy_cleanup(CURL *handle) {
     curl_easy_cleanup(handle);
+}
+
+static CURLcode ds_curl_transfer_file(CURL *handle, const char *url, const char *userpwd, int useSSL, long connectTimeout, long timeout, const char *localPath, int upload) {
+    FILE *file = fopen(localPath, upload ? "rb" : "wb");
+    if (file == NULL) {
+        return upload ? CURLE_READ_ERROR : CURLE_WRITE_ERROR;
+    }
+    ds_curl_configure(handle, url, userpwd, useSSL, connectTimeout, timeout);
+    if (upload) {
+        struct stat st;
+        if (fstat(fileno(file), &st) != 0) {
+            fclose(file);
+            return CURLE_READ_ERROR;
+        }
+        curl_easy_setopt(handle, CURLOPT_UPLOAD, 1L);
+        curl_easy_setopt(handle, CURLOPT_READDATA, file);
+        curl_easy_setopt(handle, CURLOPT_INFILESIZE_LARGE, (curl_off_t)st.st_size);
+    } else {
+        curl_easy_setopt(handle, CURLOPT_WRITEDATA, file);
+    }
+    CURLcode code = curl_easy_perform(handle);
+    fclose(file);
+    if (code != CURLE_OK && !upload) {
+        remove(localPath);
+    }
+    return code;
+}
+
+CURLcode ds_curl_download_file(CURL *handle, const char *url, const char *userpwd, int useSSL, long connectTimeout, long timeout, const char *localPath) {
+    return ds_curl_transfer_file(handle, url, userpwd, useSSL, connectTimeout, timeout, localPath, 0);
+}
+
+CURLcode ds_curl_upload_file(CURL *handle, const char *url, const char *userpwd, int useSSL, long connectTimeout, long timeout, const char *localPath) {
+    return ds_curl_transfer_file(handle, url, userpwd, useSSL, connectTimeout, timeout, localPath, 1);
 }

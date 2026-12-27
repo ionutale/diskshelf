@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import DiskShelfCore
 
 final class FakeFTPActionTransport: FTPActionTransport, FTPTransport, @unchecked Sendable {
@@ -18,6 +19,7 @@ final class FakeFTPActionTransport: FTPActionTransport, FTPTransport, @unchecked
     var removeDirectoryError: Error?
     var createDirectoryError: Error?
     var hashResults: [String: String] = [:]
+    var uploadTransform: (@Sendable (Data) -> Data)?
 
     private func parent(of path: String) -> String {
         guard let slash = path.lastIndex(of: "/") else { return "" }
@@ -174,20 +176,53 @@ final class FakeFTPActionTransport: FTPActionTransport, FTPTransport, @unchecked
 
     func download(relativePath: String, to localURL: URL) throws {
         calls.append("DOWNLOAD \(relativePath)")
-        throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+        guard let node = nodes[relativePath], node.entryType == .file else {
+            throw DiskShelfError.ftp("RETR failed: /\(relativePath) is not a file")
+        }
+        let data = node.data ?? Data(count: Int(node.size))
+        do {
+            try data.write(to: localURL)
+        } catch {
+            throw DiskShelfError.ftp("Unable to write downloaded file: \(error.localizedDescription)")
+        }
     }
 
     func upload(from localURL: URL, to relativePath: String) throws {
         calls.append("UPLOAD \(relativePath)")
-        throw DiskShelfError.unsupported("Cross-Volume Move involving FTP/FTPS is not available yet.")
+        guard nodes[relativePath] == nil else {
+            throw DiskShelfError.ftp("STOR failed: already exists: /\(relativePath)")
+        }
+        let directory = parent(of: relativePath)
+        if !directory.isEmpty {
+            guard let parentNode = nodes[directory], parentNode.entryType == .folder else {
+                throw DiskShelfError.ftp("STOR failed: parent directory missing: /\(directory)")
+            }
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: localURL)
+        } catch {
+            throw DiskShelfError.ftp("Unable to read upload file: \(error.localizedDescription)")
+        }
+        let stored = uploadTransform?(data) ?? data
+        nodes[relativePath] = Node(
+            entryType: .file,
+            size: Int64(stored.count),
+            modifiedAt: nil,
+            symlinkTarget: nil,
+            data: stored
+        )
     }
 
     func sha256(relativePath: String) throws -> String {
         calls.append("SHA256 \(relativePath)")
-        guard nodes[relativePath] != nil else {
+        if let hash = hashResults[relativePath] {
+            return hash
+        }
+        guard let node = nodes[relativePath], let data = node.data else {
             throw DiskShelfError.ftp("Remote item not found: /\(relativePath)")
         }
-        return hashResults[relativePath] ?? "fake-sha256-\(relativePath)"
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -362,25 +397,14 @@ final class FTPFileBackendTests: XCTestCase {
             }
             XCTAssertTrue(message.contains("cannot create symbolic links"), message)
         }
-        do {
-            try backend.exportFile(at: "root.txt", to: FileManager.default.temporaryDirectory.appendingPathComponent("unused"))
-            XCTFail("Expected cross FTP rejection")
-        } catch let error as DiskShelfError {
-            guard case .unsupported(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("Cross-Volume Move involving FTP"), message)
-        }
-        do {
-            try backend.importFile(from: FileManager.default.temporaryDirectory.appendingPathComponent("unused"), to: "root.txt")
-            XCTFail("Expected cross FTP rejection")
-        } catch let error as DiskShelfError {
-            guard case .unsupported(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("Cross-Volume Move involving FTP"), message)
-        }
-        XCTAssertFalse(fake.calls.contains { $0.hasPrefix("DOWNLOAD") || $0.hasPrefix("UPLOAD") })
+        let exportedURL = FileManager.default.temporaryDirectory.appendingPathComponent("ftp-export-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: exportedURL) }
+        try backend.exportFile(at: "Target/renamed.txt", to: exportedURL)
+        XCTAssertEqual(try Data(contentsOf: exportedURL), Data("abc".utf8))
+        try backend.importFile(from: exportedURL, to: "Target/imported.txt")
+        XCTAssertEqual(fake.data(at: "Target/imported.txt"), Data("abc".utf8))
+        XCTAssertTrue(fake.calls.contains("DOWNLOAD Target/renamed.txt"))
+        XCTAssertTrue(fake.calls.contains("UPLOAD Target/imported.txt"))
     }
 
     func testRecursiveDeleteRemovesChildrenThenDirectoriesWithoutFollowingSymlinks() throws {
@@ -871,101 +895,5 @@ final class FTPActionExecutorTests: XCTestCase {
         XCTAssertEqual(conflictTarget.action.status, .conflict)
         XCTAssertTrue(conflictTarget.action.errorMessage?.contains("Symlink target changed") == true)
         XCTAssertTrue(fake2.hasNode("latest"))
-    }
-
-    func testCrossVolumeMovesInvolvingFTPAreRejectedBeforeTouchingBackends() async throws {
-        let dbDir = try makeTempDir()
-        let localRoot = try makeTempDir()
-        defer {
-            try? FileManager.default.removeItem(at: dbDir)
-            try? FileManager.default.removeItem(at: localRoot)
-        }
-        let fake = FakeFTPActionTransport()
-        fake.addFile("file.txt", data: Data("keep".utf8), modifiedAt: referenceDate)
-        let store = try makeStore(in: dbDir)
-        let ftpVolume = try await insertFTPVolume(store: store, kind: .ftp)
-        let localVolume = try await store.insertVolume(Volume(
-            kind: .folder,
-            name: "Local",
-            identityKey: "local:\(UUID().uuidString)",
-            endpoint: localRoot.path
-        ))
-        let (checker, _) = try setupEnvironment(store: store, volume: ftpVolume, transport: fake)
-        let factoryCalls = Counter()
-        let factory: ScheduledActionExecutor.BackendFactory = { _ in
-            factoryCalls.increment()
-            return FTPFileBackend(configuration: FTPConfiguration(host: "ftp.example.com"), transport: fake)
-        }
-
-        let ftpToLocal = try await store.insertScheduledAction(ScheduledAction(
-            kind: .move,
-            sourceVolumeID: ftpVolume.id,
-            sourceRelativePath: "file.txt",
-            destinationVolumeID: localVolume.id,
-            destinationRelativePath: "file.txt",
-            fingerprint: ActionFingerprint(entryType: .file, logicalSize: 4, modifiedAt: referenceDate, name: "file.txt")
-        ))
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: ftpToLocal.id,
-                store: store,
-                availabilityChecker: checker,
-                backendFactory: factory
-            )
-            XCTFail("Expected FTP cross-volume rejection")
-        } catch let error as DiskShelfError {
-            guard case .unsupported(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("Cross-Volume Move involving FTP/FTPS is not available yet"), message)
-        }
-
-        let localToFTP = try await store.insertScheduledAction(ScheduledAction(
-            kind: .move,
-            sourceVolumeID: localVolume.id,
-            sourceRelativePath: "file.txt",
-            destinationVolumeID: ftpVolume.id,
-            destinationRelativePath: "file.txt",
-            fingerprint: ActionFingerprint(entryType: .file, logicalSize: 4, modifiedAt: referenceDate, name: "file.txt")
-        ))
-        do {
-            _ = try await ScheduledActionExecutor.execute(
-                actionID: localToFTP.id,
-                store: store,
-                availabilityChecker: checker,
-                backendFactory: factory
-            )
-            XCTFail("Expected FTP cross-volume rejection")
-        } catch let error as DiskShelfError {
-            guard case .unsupported(let message) = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-            XCTAssertTrue(message.contains("Cross-Volume Move involving FTP/FTPS is not available yet"), message)
-        }
-
-        XCTAssertEqual(factoryCalls.value, 0)
-        XCTAssertTrue(fake.calls.isEmpty)
-        XCTAssertTrue(fake.hasNode("file.txt"))
-        let firstStatus = try await store.scheduledAction(id: ftpToLocal.id)?.status
-        let secondStatus = try await store.scheduledAction(id: localToFTP.id)?.status
-        XCTAssertEqual(firstStatus, .pending)
-        XCTAssertEqual(secondStatus, .pending)
-    }
-}
-
-private final class Counter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    var value: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return count
-    }
-
-    func increment() {
-        lock.lock()
-        count += 1
-        lock.unlock()
     }
 }

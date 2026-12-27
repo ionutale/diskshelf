@@ -53,5 +53,21 @@ A set of Entries in the selected Snapshots confirmed by Content Hash to have ide
 _Avoid_: duplicate set, clone group
 
 **Treemap**:
-A visual map of a folder subtree in which each rectangle represents an Entry, its area represents physical or logical size, and its color represents file kind.
+A visual folder-subtree map where rectangle area represents physical or logical size and color represents file kind.
 _Avoid_: disk map, block map
+
+**Scheduled Action**:
+A persistent, user-created request to Move or Delete one Entry, optionally with a Not-before time and requiring explicit approval before execution.
+_Avoid_: job, task, deferred command
+
+**Not-before**:
+An optional date/time on a Scheduled Action; approval is unavailable before it but is still required afterward.
+_Avoid_: timer, cron, run-at
+
+**Action Conflict**:
+A state where the live source no longer matches the recorded Snapshot fingerprint (or is missing), requiring an explicit override and confirmation before execution.
+_Avoid_: stale error, validation warning
+
+**Action History**:
+Finalized Scheduled Actions (completed, failed, or cancelled) retained for review until cleared.
+_Avoid_: log, audit trail

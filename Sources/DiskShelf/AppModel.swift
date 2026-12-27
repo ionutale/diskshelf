@@ -58,6 +58,7 @@ enum AppSheet: Identifiable {
     case editVolume(Volume)
     case duplicates
     case compareSnapshots
+    case scheduleDelete(entry: Entry, volumeID: Int64)
 
     var id: String {
         switch self {
@@ -67,6 +68,7 @@ enum AppSheet: Identifiable {
         case .editVolume(let volume): return "editVolume-\(volume.id)"
         case .duplicates: return "duplicates"
         case .compareSnapshots: return "compareSnapshots"
+        case .scheduleDelete(let entry, let volumeID): return "scheduleDelete-\(entry.id)-\(volumeID)"
         }
     }
 }
@@ -134,6 +136,8 @@ final class AppModel: ObservableObject {
 
     @Published var alertMessage: String?
     @Published var sheet: AppSheet?
+    @Published var scheduledActions: [ScheduledAction] = []
+    @Published var showingScheduledActions: Bool = false
 
     private var scanQueue: [Volume] = []
     private var activeScanControl: ScanControl?
@@ -170,6 +174,7 @@ final class AppModel: ObservableObject {
             }
             volumes = loadedVolumes
             snapshotsByVolume = loadedSnapshots
+            await reloadScheduledActions()
 
             if let snapshotID, let snapshot = findSnapshot(id: snapshotID) {
                 await selectSnapshot(snapshot)
@@ -221,6 +226,7 @@ final class AppModel: ObservableObject {
     // MARK: - Snapshot browsing
 
     func selectSnapshot(_ snapshot: Snapshot) async {
+        showingScheduledActions = false
         selectedSnapshotID = snapshot.id
         selectedVolumeID = snapshot.volumeID
         currentPath = ""
@@ -877,6 +883,75 @@ final class AppModel: ObservableObject {
     func clearDiff() {
         diffResult = nil
         isDiffing = false
+    }
+
+    // MARK: - Scheduled Actions
+
+    var pendingScheduledActionCount: Int {
+        scheduledActions.filter { $0.status == .pending || $0.status == .conflict }.count
+    }
+
+    var pendingScheduledActions: [ScheduledAction] {
+        scheduledActions.filter { $0.status == .pending || $0.status == .conflict }
+    }
+
+    func reloadScheduledActions() async {
+        do {
+            scheduledActions = try await store.scheduledActions()
+        } catch {
+            report(error)
+        }
+    }
+
+    func showScheduledActions() {
+        showingScheduledActions = true
+        selectedEntryID = nil
+        selectedEntry = nil
+        selectedEntryVolumeID = nil
+        selectedEntryTags = []
+        noteDraft = ""
+        Task { await reloadScheduledActions() }
+    }
+
+    func presentScheduleDelete(entry: Entry, volumeID: Int64) {
+        guard let volume = volume(id: volumeID) else { return }
+        guard volume.kind == .folder || volume.kind == .removable else { return }
+        sheet = .scheduleDelete(entry: entry, volumeID: volumeID)
+    }
+
+    func scheduleDelete(entry: Entry, volume: Volume) async -> Bool {
+        guard volume.kind == .folder || volume.kind == .removable else {
+            alertMessage = "Scheduled actions for this Volume kind are not available yet."
+            return false
+        }
+        let snapshotDate = findSnapshot(id: entry.snapshotID)?.scannedAt
+        let action = ScheduledAction(
+            kind: .delete,
+            sourceVolumeID: volume.id,
+            sourceRelativePath: entry.relativePath,
+            sourceSnapshotID: entry.snapshotID > 0 ? entry.snapshotID : nil,
+            sourceSnapshotScannedAt: snapshotDate,
+            fingerprint: ActionFingerprint(entry: entry),
+            createdAt: Date(),
+            status: .pending
+        )
+        do {
+            _ = try await store.insertScheduledAction(action)
+            await reloadScheduledActions()
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    func cancelScheduledAction(_ action: ScheduledAction) async {
+        do {
+            _ = try await store.cancelScheduledAction(id: action.id, at: Date())
+            await reloadScheduledActions()
+        } catch {
+            report(error)
+        }
     }
 
     // MARK: - Export

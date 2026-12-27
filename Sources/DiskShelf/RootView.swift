@@ -94,6 +94,8 @@ struct RootView: View {
                 DuplicateFinderView()
             case .compareSnapshots:
                 CompareSnapshotsView()
+            case .scheduleDelete(let entry, let volumeID):
+                ScheduleDeleteView(entry: entry, volumeID: volumeID)
             }
         }
         .alert("DiskShelf", isPresented: Binding(

@@ -47,6 +47,35 @@ struct SidebarView: View {
             .padding(.vertical, 10)
             Divider()
 
+            Button {
+                model.showScheduledActions()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(model.showingScheduledActions ? Color.accentColor : .secondary)
+                    Text("Scheduled Actions")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    if model.pendingScheduledActionCount > 0 {
+                        Text("\(model.pendingScheduledActionCount)")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.22), in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(model.showingScheduledActions ? Color.accentColor.opacity(0.18) : Color.clear)
+                )
+                .padding(.horizontal, 8)
+            }
+            .buttonStyle(.plain)
+            .padding(.vertical, 4)
+            Divider()
+
             if model.volumes.isEmpty {
                 ContentUnavailableView {
                     Label("No Volumes Yet", systemImage: "externaldrive.badge.plus")
@@ -73,7 +102,7 @@ struct SidebarView: View {
                                         snapshot: snapshot,
                                         volumeName: volume.name,
                                         isLatest: index == 0,
-                                        isSelected: model.selectedSnapshotID == snapshot.id
+                                        isSelected: !model.showingScheduledActions && model.selectedSnapshotID == snapshot.id
                                     )
                                     .contentShape(Rectangle())
                                     .onTapGesture {

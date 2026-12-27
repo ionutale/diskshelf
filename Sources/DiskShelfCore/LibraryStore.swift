@@ -844,4 +844,148 @@ public actor LibraryStore {
             candidateSnapshotID: candidateSnapshotID
         )
     }
+
+    // MARK: - Scheduled Actions
+
+    private static let scheduledActionColumns = """
+    id, kind, source_volume_id, source_relative_path, destination_volume_id, destination_relative_path, source_snapshot_id, source_snapshot_scanned_at, fingerprint_type, fingerprint_logical_size, fingerprint_physical_size, fingerprint_modified_at, fingerprint_file_id, fingerprint_symlink_target, fingerprint_name, created_at, not_before, status, approved_at, started_at, completed_at, resolved_destination_path, working_temp_path, error_message, result_message
+    """
+
+    private func decodeScheduledAction(_ stmt: SQLiteStatement, offset: Int32 = 0) throws -> ScheduledAction {
+        let kindRaw = stmt.string(offset + 1) ?? ""
+        guard let kind = ScheduledActionKind(rawValue: kindRaw) else {
+            throw DiskShelfError.invalidInput("Unknown scheduled action kind \(kindRaw)")
+        }
+        let statusRaw = stmt.string(offset + 17) ?? ""
+        guard let status = ScheduledActionStatus(rawValue: statusRaw) else {
+            throw DiskShelfError.invalidInput("Unknown scheduled action status \(statusRaw)")
+        }
+        let typeRaw = stmt.string(offset + 8) ?? ""
+        guard let entryType = EntryType(rawValue: typeRaw) else {
+            throw DiskShelfError.invalidInput("Unknown fingerprint entry type \(typeRaw)")
+        }
+        let fingerprint = ActionFingerprint(
+            entryType: entryType,
+            logicalSize: stmt.int64(offset + 9),
+            physicalSize: stmt.int64(offset + 10),
+            modifiedAt: stmt.optionalDouble(offset + 11).map(Self.date),
+            fileID: stmt.optionalInt64(offset + 12).map { UInt64($0) },
+            symlinkTarget: stmt.string(offset + 13),
+            name: stmt.string(offset + 14) ?? ""
+        )
+        return ScheduledAction(
+            id: stmt.int64(offset + 0),
+            kind: kind,
+            sourceVolumeID: stmt.int64(offset + 2),
+            sourceRelativePath: stmt.string(offset + 3) ?? "",
+            destinationVolumeID: stmt.optionalInt64(offset + 4),
+            destinationRelativePath: stmt.string(offset + 5),
+            sourceSnapshotID: stmt.optionalInt64(offset + 6),
+            sourceSnapshotScannedAt: stmt.optionalDouble(offset + 7).map(Self.date),
+            fingerprint: fingerprint,
+            createdAt: Self.date(stmt.double(offset + 15)),
+            notBefore: stmt.optionalDouble(offset + 16).map(Self.date),
+            status: status,
+            approvedAt: stmt.optionalDouble(offset + 18).map(Self.date),
+            startedAt: stmt.optionalDouble(offset + 19).map(Self.date),
+            completedAt: stmt.optionalDouble(offset + 20).map(Self.date),
+            resolvedDestinationPath: stmt.string(offset + 21),
+            workingTempPath: stmt.string(offset + 22),
+            errorMessage: stmt.string(offset + 23),
+            resultMessage: stmt.string(offset + 24)
+        )
+    }
+
+    @discardableResult
+    public func insertScheduledAction(_ action: ScheduledAction) throws -> ScheduledAction {
+        let stmt = try db.prepare("""
+        INSERT INTO scheduled_actions (kind, source_volume_id, source_relative_path, destination_volume_id, destination_relative_path, source_snapshot_id, source_snapshot_scanned_at, fingerprint_type, fingerprint_logical_size, fingerprint_physical_size, fingerprint_modified_at, fingerprint_file_id, fingerprint_symlink_target, fingerprint_name, created_at, not_before, status, approved_at, started_at, completed_at, resolved_destination_path, working_temp_path, error_message, result_message)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """)
+        defer { stmt.finalize() }
+        bindScheduledActionFields(action, to: stmt)
+        try stmt.step()
+        var inserted = action
+        inserted.id = db.lastInsertRowID
+        return inserted
+    }
+
+    private func bindScheduledActionFields(_ action: ScheduledAction, to stmt: SQLiteStatement) {
+        stmt.bind(1, action.kind.rawValue)
+        stmt.bind(2, action.sourceVolumeID)
+        stmt.bind(3, action.sourceRelativePath)
+        stmt.bind(4, action.destinationVolumeID)
+        stmt.bind(5, action.destinationRelativePath)
+        stmt.bind(6, action.sourceSnapshotID)
+        stmt.bind(7, action.sourceSnapshotScannedAt?.timeIntervalSince1970)
+        stmt.bind(8, action.fingerprint.entryType.rawValue)
+        stmt.bind(9, action.fingerprint.logicalSize)
+        stmt.bind(10, action.fingerprint.physicalSize)
+        stmt.bind(11, action.fingerprint.modifiedAt?.timeIntervalSince1970)
+        stmt.bind(12, action.fingerprint.fileID.map { Int64($0) })
+        stmt.bind(13, action.fingerprint.symlinkTarget)
+        stmt.bind(14, action.fingerprint.name)
+        stmt.bind(15, action.createdAt.timeIntervalSince1970)
+        stmt.bind(16, action.notBefore?.timeIntervalSince1970)
+        stmt.bind(17, action.status.rawValue)
+        stmt.bind(18, action.approvedAt?.timeIntervalSince1970)
+        stmt.bind(19, action.startedAt?.timeIntervalSince1970)
+        stmt.bind(20, action.completedAt?.timeIntervalSince1970)
+        stmt.bind(21, action.resolvedDestinationPath)
+        stmt.bind(22, action.workingTempPath)
+        stmt.bind(23, action.errorMessage)
+        stmt.bind(24, action.resultMessage)
+    }
+
+    public func scheduledAction(id: Int64) throws -> ScheduledAction? {
+        let stmt = try db.prepare("SELECT \(Self.scheduledActionColumns) FROM scheduled_actions WHERE id = ?")
+        defer { stmt.finalize() }
+        stmt.bind(1, id)
+        guard try stmt.step() else { return nil }
+        return try decodeScheduledAction(stmt)
+    }
+
+    public func scheduledActions() throws -> [ScheduledAction] {
+        let stmt = try db.prepare("SELECT \(Self.scheduledActionColumns) FROM scheduled_actions ORDER BY created_at ASC, id ASC")
+        defer { stmt.finalize() }
+        var result: [ScheduledAction] = []
+        while try stmt.step() {
+            result.append(try decodeScheduledAction(stmt))
+        }
+        return result
+    }
+
+    public func pendingScheduledActions() throws -> [ScheduledAction] {
+        let stmt = try db.prepare("SELECT \(Self.scheduledActionColumns) FROM scheduled_actions WHERE status IN ('pending', 'conflict') ORDER BY created_at ASC, id ASC")
+        defer { stmt.finalize() }
+        var result: [ScheduledAction] = []
+        while try stmt.step() {
+            result.append(try decodeScheduledAction(stmt))
+        }
+        return result
+    }
+
+    public func updateScheduledAction(_ action: ScheduledAction) throws {
+        let stmt = try db.prepare("""
+        UPDATE scheduled_actions SET kind = ?, source_volume_id = ?, source_relative_path = ?, destination_volume_id = ?, destination_relative_path = ?, source_snapshot_id = ?, source_snapshot_scanned_at = ?, fingerprint_type = ?, fingerprint_logical_size = ?, fingerprint_physical_size = ?, fingerprint_modified_at = ?, fingerprint_file_id = ?, fingerprint_symlink_target = ?, fingerprint_name = ?, created_at = ?, not_before = ?, status = ?, approved_at = ?, started_at = ?, completed_at = ?, resolved_destination_path = ?, working_temp_path = ?, error_message = ?, result_message = ? WHERE id = ?
+        """)
+        defer { stmt.finalize() }
+        bindScheduledActionFields(action, to: stmt)
+        stmt.bind(25, action.id)
+        try stmt.step()
+    }
+
+    @discardableResult
+    public func cancelScheduledAction(id: Int64, at date: Date = Date()) throws -> ScheduledAction? {
+        guard let action = try scheduledAction(id: id) else { return nil }
+        guard action.status == .pending || action.status == .conflict else {
+            throw DiskShelfError.invalidInput("Only pending or conflict actions can be cancelled")
+        }
+        var updated = action
+        updated.status = .cancelled
+        updated.completedAt = date
+        try updateScheduledAction(updated)
+        return updated
+    }
+
 }

@@ -12,31 +12,35 @@ struct MainContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BreadcrumbBar()
-            Divider()
-            SearchFilterBar()
-            Divider()
-
-            if model.selectedSnapshotID == nil && !model.isSearchActive {
-                ContentUnavailableView {
-                    Label("No Snapshot Selected", systemImage: "tray")
-                } description: {
-                    Text("Add a Source and run a Scan to start cataloging your disks, shares, and servers.")
-                } actions: {
-                    Button("Scan Folder…") { model.chooseLocalFolder() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.isSearchActive {
-                SearchResultsView()
+            if model.showingScheduledActions {
+                ScheduledActionsView()
             } else {
-                BrowserHeader()
+                BreadcrumbBar()
                 Divider()
-                switch model.browserMode {
-                case .list:
-                    EntryTableView()
-                case .treemap:
-                    TreemapBrowserView()
+                SearchFilterBar()
+                Divider()
+
+                if model.selectedSnapshotID == nil && !model.isSearchActive {
+                    ContentUnavailableView {
+                        Label("No Snapshot Selected", systemImage: "tray")
+                    } description: {
+                        Text("Add a Source and run a Scan to start cataloging your disks, shares, and servers.")
+                    } actions: {
+                        Button("Scan Folder…") { model.chooseLocalFolder() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.isSearchActive {
+                    SearchResultsView()
+                } else {
+                    BrowserHeader()
+                    Divider()
+                    switch model.browserMode {
+                    case .list:
+                        EntryTableView()
+                    case .treemap:
+                        TreemapBrowserView()
+                    }
                 }
             }
         }
@@ -275,6 +279,12 @@ private struct EntryTableView: View {
                         reveal(entry: entry)
                     }
                     .disabled(!canReveal(entry: entry))
+                    if let volume = model.selectedVolume, volume.kind == .folder || volume.kind == .removable {
+                        Divider()
+                        Button("Schedule Delete…", role: .destructive) {
+                            model.presentScheduleDelete(entry: entry, volumeID: volume.id)
+                        }
+                    }
                 }
             } primaryAction: { ids in
                 if let id = ids.first, let entry = model.entries.first(where: { $0.id == id }), entry.isDirectory {

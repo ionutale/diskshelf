@@ -70,6 +70,14 @@ struct InspectorView: View {
                     BadgeLabel(text: volume.name, tint: .green)
                 }
             }
+            if let volume = model.volume(id: volumeID), volume.kind == .folder || volume.kind == .removable {
+                Button(role: .destructive) {
+                    model.presentScheduleDelete(entry: entry, volumeID: volumeID)
+                } label: {
+                    Label("Schedule Delete…", systemImage: "trash")
+                }
+                .controlSize(.small)
+            }
         }
     }
 

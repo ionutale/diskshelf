@@ -1,7 +1,7 @@
 import Foundation
 
 public enum Schema {
-    public static let currentVersion: Int32 = 1
+    public static let currentVersion: Int32 = 2
 
     public static let createTablesSQL = """
     CREATE TABLE IF NOT EXISTS volumes (
@@ -101,16 +101,55 @@ public enum Schema {
     CREATE INDEX IF NOT EXISTS idx_tags_volume_path ON tags(volume_id, relative_path);
     """
 
+    public static let createScheduledActionsSQL = """
+    CREATE TABLE IF NOT EXISTS scheduled_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        source_volume_id INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+        source_relative_path TEXT NOT NULL,
+        destination_volume_id INTEGER REFERENCES volumes(id) ON DELETE CASCADE,
+        destination_relative_path TEXT,
+        source_snapshot_id INTEGER,
+        source_snapshot_scanned_at REAL,
+        fingerprint_type TEXT NOT NULL,
+        fingerprint_logical_size INTEGER NOT NULL DEFAULT 0,
+        fingerprint_physical_size INTEGER NOT NULL DEFAULT 0,
+        fingerprint_modified_at REAL,
+        fingerprint_file_id INTEGER,
+        fingerprint_symlink_target TEXT,
+        fingerprint_name TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        not_before REAL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        approved_at REAL,
+        started_at REAL,
+        completed_at REAL,
+        resolved_destination_path TEXT,
+        working_temp_path TEXT,
+        error_message TEXT,
+        result_message TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_scheduled_actions_status ON scheduled_actions(status, created_at, id);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_actions_source ON scheduled_actions(source_volume_id);
+    """
+
     public static func migrate(_ db: SQLiteDatabase) throws {
-        let version = try db.userVersion()
-        if version < 1 {
+        let initialVersion = try db.userVersion()
+        if initialVersion > currentVersion {
+            throw SQLiteError(code: 0, message: "Library schema version \(initialVersion) is newer than supported version \(currentVersion)")
+        }
+        if initialVersion < 1 {
             try db.transaction {
                 try db.execute(createTablesSQL)
                 try db.setUserVersion(1)
             }
         }
-        if version > currentVersion {
-            throw SQLiteError(code: 0, message: "Library schema version \(version) is newer than supported version \(currentVersion)")
+        let version = try db.userVersion()
+        if version < 2 {
+            try db.transaction {
+                try db.execute(createScheduledActionsSQL)
+                try db.setUserVersion(2)
+            }
         }
     }
 }

@@ -574,3 +574,77 @@ private struct DiffKindBadge: View {
         }
     }
 }
+
+struct ScheduleDeleteView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let entry: Entry
+    let volumeID: Int64
+    @State private var isSubmitting = false
+
+    private var volume: Volume? {
+        model.volume(id: volumeID)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Schedule Delete")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Button("Cancel") { dismiss() }
+            }
+            .padding(16)
+            Divider()
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Source")
+                        .font(.headline)
+                    LabeledContent("Volume", value: volume?.name ?? "Unavailable Volume")
+                    LabeledContent("Path", value: entry.relativePath.isEmpty ? "/" : entry.relativePath)
+                    LabeledContent("Type", value: entry.isDirectory ? (entry.isPackage ? "Package" : "Folder") : entry.entryType.displayName)
+                    LabeledContent("Kind", value: entry.kind)
+                    LabeledContent("Size", value: "\(formatBytes(entry.logicalSize)) (\(entry.logicalSize) bytes)")
+                    if let snapshot = model.findSnapshot(id: entry.snapshotID) {
+                        LabeledContent("Snapshot", value: formatDateLong(snapshot.scannedAt))
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Permanent delete — no Trash, no undo")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Text("This will permanently delete “\(entry.name)” and, for folders, everything inside it. Nothing is deleted now; the action waits in Scheduled Actions until you approve it when the Volume is online, then verifies the live item before deleting.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(20)
+            .frame(width: 540)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Create Schedule") {
+                    guard let volume else { return }
+                    isSubmitting = true
+                    Task {
+                        let ok = await model.scheduleDelete(entry: entry, volume: volume)
+                        isSubmitting = false
+                        if ok { dismiss() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(isSubmitting || volume == nil)
+            }
+            .padding(16)
+        }
+    }
+}

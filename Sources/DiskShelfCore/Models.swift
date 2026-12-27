@@ -505,3 +505,132 @@ public enum EntrySortKey: String, Sendable, CaseIterable {
     case createdAt
 }
 
+
+public enum ScheduledActionKind: String, Codable, Sendable, CaseIterable {
+    case move
+    case delete
+}
+
+public enum ScheduledActionStatus: String, Codable, Sendable, CaseIterable {
+    case pending
+    case conflict
+    case running
+    case completed
+    case failed
+    case cancelled
+
+    public var isFinal: Bool {
+        switch self {
+        case .completed, .failed, .cancelled: return true
+        case .pending, .conflict, .running: return false
+        }
+    }
+}
+
+public struct ActionFingerprint: Hashable, Sendable {
+    public var entryType: EntryType
+    public var logicalSize: Int64
+    public var physicalSize: Int64
+    public var modifiedAt: Date?
+    public var fileID: UInt64?
+    public var symlinkTarget: String?
+    public var name: String
+
+    public init(entry: Entry) {
+        self.entryType = entry.entryType
+        self.logicalSize = entry.logicalSize
+        self.physicalSize = entry.physicalSize
+        self.modifiedAt = entry.modifiedAt
+        self.fileID = entry.fileID
+        self.symlinkTarget = entry.symlinkTarget
+        self.name = entry.name
+    }
+
+    public init(
+        entryType: EntryType,
+        logicalSize: Int64,
+        physicalSize: Int64 = 0,
+        modifiedAt: Date? = nil,
+        fileID: UInt64? = nil,
+        symlinkTarget: String? = nil,
+        name: String = ""
+    ) {
+        self.entryType = entryType
+        self.logicalSize = logicalSize
+        self.physicalSize = physicalSize
+        self.modifiedAt = modifiedAt
+        self.fileID = fileID
+        self.symlinkTarget = symlinkTarget
+        self.name = name
+    }
+}
+
+public struct ScheduledAction: Identifiable, Hashable, Sendable {
+    public var id: Int64
+    public var kind: ScheduledActionKind
+    public var sourceVolumeID: Int64
+    public var sourceRelativePath: String
+    public var destinationVolumeID: Int64?
+    public var destinationRelativePath: String?
+    public var sourceSnapshotID: Int64?
+    public var sourceSnapshotScannedAt: Date?
+    public var fingerprint: ActionFingerprint
+    public var createdAt: Date
+    public var notBefore: Date?
+    public var status: ScheduledActionStatus
+    public var approvedAt: Date?
+    public var startedAt: Date?
+    public var completedAt: Date?
+    public var resolvedDestinationPath: String?
+    public var workingTempPath: String?
+    public var errorMessage: String?
+    public var resultMessage: String?
+
+    public init(
+        id: Int64 = 0,
+        kind: ScheduledActionKind,
+        sourceVolumeID: Int64,
+        sourceRelativePath: String,
+        destinationVolumeID: Int64? = nil,
+        destinationRelativePath: String? = nil,
+        sourceSnapshotID: Int64? = nil,
+        sourceSnapshotScannedAt: Date? = nil,
+        fingerprint: ActionFingerprint,
+        createdAt: Date = Date(),
+        notBefore: Date? = nil,
+        status: ScheduledActionStatus = .pending,
+        approvedAt: Date? = nil,
+        startedAt: Date? = nil,
+        completedAt: Date? = nil,
+        resolvedDestinationPath: String? = nil,
+        workingTempPath: String? = nil,
+        errorMessage: String? = nil,
+        resultMessage: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.sourceVolumeID = sourceVolumeID
+        self.sourceRelativePath = sourceRelativePath
+        self.destinationVolumeID = destinationVolumeID
+        self.destinationRelativePath = destinationRelativePath
+        self.sourceSnapshotID = sourceSnapshotID
+        self.sourceSnapshotScannedAt = sourceSnapshotScannedAt
+        self.fingerprint = fingerprint
+        self.createdAt = createdAt
+        self.notBefore = notBefore
+        self.status = status
+        self.approvedAt = approvedAt
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.resolvedDestinationPath = resolvedDestinationPath
+        self.workingTempPath = workingTempPath
+        self.errorMessage = errorMessage
+        self.resultMessage = resultMessage
+    }
+
+    public var isFinal: Bool { status.isFinal }
+
+    public var isCrossVolumeMove: Bool {
+        kind == .move && destinationVolumeID != nil && destinationVolumeID != sourceVolumeID
+    }
+}

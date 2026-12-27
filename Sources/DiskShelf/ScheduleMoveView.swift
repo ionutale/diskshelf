@@ -32,7 +32,7 @@ struct ScheduleMoveView: View {
     }
 
     private var destinationVolumeOptions: [Volume] {
-        model.volumes.filter { $0.kind == .folder || $0.kind == .removable }
+        model.volumes.filter { model.supportsScheduledActions($0) }
     }
 
     private var validation: Result<String, Error> {
@@ -52,12 +52,15 @@ struct ScheduleMoveView: View {
                 return .success(validated)
             }
             _ = try ScheduledActionRules.validateRelativePath(entry.relativePath)
-            try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
-                sourceEndpoint: sourceVolume.endpoint,
-                sourceRelativePath: entry.relativePath,
-                destinationEndpoint: destinationVolume.endpoint,
-                destinationRelativePath: destination
-            )
+            let localKinds: Set<VolumeKind> = [.folder, .removable]
+            if localKinds.contains(sourceVolume.kind), localKinds.contains(destinationVolume.kind) {
+                try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
+                    sourceEndpoint: sourceVolume.endpoint,
+                    sourceRelativePath: entry.relativePath,
+                    destinationEndpoint: destinationVolume.endpoint,
+                    destinationRelativePath: destination
+                )
+            }
             return .success(destination)
         } catch {
             return .failure(error)
@@ -102,7 +105,7 @@ struct ScheduleMoveView: View {
                         .font(.headline)
                     Picker("Destination Volume", selection: $destinationVolumeID) {
                         ForEach(destinationVolumeOptions) { volume in
-                            Text(volume.kind == .removable ? "\(volume.name) (Removable)" : volume.name)
+                            Text(volume.kind == .folder ? volume.name : "\(volume.name) (\(volume.kind.displayName))")
                                 .tag(volume.id)
                         }
                     }

@@ -57,11 +57,11 @@ public enum ScheduledActionExecutor {
             destinationVolume = resolvedDestinationVolume
         }
 
-        guard Self.supportsLocalActions(sourceVolume.kind) else {
+        guard Self.supportsScheduledActions(sourceVolume.kind) else {
             throw DiskShelfError.unsupported("Scheduled actions for \(sourceVolume.kind.displayName) Volumes are not available yet.")
         }
         if let destinationVolume {
-            guard Self.supportsLocalActions(destinationVolume.kind) else {
+            guard Self.supportsScheduledActions(destinationVolume.kind) else {
                 throw DiskShelfError.unsupported("Scheduled actions for \(destinationVolume.kind.displayName) Volumes are not available yet.")
             }
         }
@@ -82,35 +82,41 @@ public enum ScheduledActionExecutor {
             }
         }
 
-        // Resolve physical roots for Move. Two cataloged Volumes pointing at the same physical
-        // root behave as a same-Volume Move; a destination inside the source tree is rejected.
+        // Resolve physical roots for local/removable Move. Two cataloged Volumes pointing at the same
+        // physical root behave as a same-Volume Move; a destination inside the source tree is rejected.
+        // SMB Volumes are always distinct roots unless they are the same Volume record.
         var samePhysicalRoot = destinationVolume == nil || destinationVolume?.id == sourceVolume.id
         if let destinationVolume, destinationVolume.id != sourceVolume.id {
-            guard let sourceRoot = availabilityChecker.resolveLocalRoot(for: sourceVolume),
-                  let destinationRoot = availabilityChecker.resolveLocalRoot(for: destinationVolume) else {
-                throw DiskShelfError.unavailable("Unable to resolve Volume physical roots.")
-            }
-            let sourcePhysicalRoot = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
-            let destinationPhysicalRoot = destinationRoot.resolvingSymlinksInPath().standardizedFileURL.path
-            samePhysicalRoot = sourcePhysicalRoot == destinationPhysicalRoot
-            if !samePhysicalRoot, action.fingerprint.entryType == .folder, let destinationPath {
-                let sourcePhysicalPath = URL(fileURLWithPath: sourcePhysicalRoot)
-                    .appendingPathComponent(sourcePath)
-                    .resolvingSymlinksInPath()
-                    .standardizedFileURL.path
-                let destinationPhysicalPath = URL(fileURLWithPath: destinationPhysicalRoot)
-                    .appendingPathComponent(destinationPath)
-                    .resolvingSymlinksInPath()
-                    .standardizedFileURL.path
-                if ScheduledActionRules.endpointPathIsInside(destinationPhysicalPath, of: sourcePhysicalPath) {
-                    throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+            if Self.supportsLocalRootResolution(sourceVolume.kind),
+               Self.supportsLocalRootResolution(destinationVolume.kind) {
+                guard let sourceRoot = availabilityChecker.resolveLocalRoot(for: sourceVolume),
+                      let destinationRoot = availabilityChecker.resolveLocalRoot(for: destinationVolume) else {
+                    throw DiskShelfError.unavailable("Unable to resolve Volume physical roots.")
                 }
-            } else if samePhysicalRoot, let destinationPath {
-                // Two cataloged Volumes can resolve to the same physical root; apply same-Volume rules.
-                _ = try ScheduledActionRules.validateMove(
-                    sourceRelativePath: sourcePath,
-                    destinationRelativePath: destinationPath
-                )
+                let sourcePhysicalRoot = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
+                let destinationPhysicalRoot = destinationRoot.resolvingSymlinksInPath().standardizedFileURL.path
+                samePhysicalRoot = sourcePhysicalRoot == destinationPhysicalRoot
+                if !samePhysicalRoot, action.fingerprint.entryType == .folder, let destinationPath {
+                    let sourcePhysicalPath = URL(fileURLWithPath: sourcePhysicalRoot)
+                        .appendingPathComponent(sourcePath)
+                        .resolvingSymlinksInPath()
+                        .standardizedFileURL.path
+                    let destinationPhysicalPath = URL(fileURLWithPath: destinationPhysicalRoot)
+                        .appendingPathComponent(destinationPath)
+                        .resolvingSymlinksInPath()
+                        .standardizedFileURL.path
+                    if ScheduledActionRules.endpointPathIsInside(destinationPhysicalPath, of: sourcePhysicalPath) {
+                        throw DiskShelfError.invalidInput("Destination overlaps the source tree.")
+                    }
+                } else if samePhysicalRoot, let destinationPath {
+                    // Two cataloged Volumes can resolve to the same physical root; apply same-Volume rules.
+                    _ = try ScheduledActionRules.validateMove(
+                        sourceRelativePath: sourcePath,
+                        destinationRelativePath: destinationPath
+                    )
+                }
+            } else {
+                samePhysicalRoot = false
             }
         }
 
@@ -276,7 +282,11 @@ public enum ScheduledActionExecutor {
         }
     }
 
-    private static func supportsLocalActions(_ kind: VolumeKind) -> Bool {
+    private static func supportsScheduledActions(_ kind: VolumeKind) -> Bool {
+        kind == .folder || kind == .removable || kind == .smb
+    }
+
+    private static func supportsLocalRootResolution(_ kind: VolumeKind) -> Bool {
         kind == .folder || kind == .removable
     }
 

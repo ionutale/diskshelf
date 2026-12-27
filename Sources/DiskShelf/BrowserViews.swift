@@ -280,7 +280,7 @@ private struct EntryTableView: View {
                     }
                     .disabled(!canReveal(entry: entry))
                     if let volume = model.selectedVolume,
-                       (volume.kind == .folder || volume.kind == .removable),
+                       model.supportsScheduledActions(volume),
                        !entry.relativePath.isEmpty,
                        !entry.isTombstone {
                         Divider()

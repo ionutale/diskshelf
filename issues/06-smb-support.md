@@ -4,10 +4,10 @@
 
 **Blocked by:** 05.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Opening Scheduled Actions / Refresh checks SMB source availability using stored credentials without interactive auth prompts and reports Online/Offline reason.
-- [ ] SMB backend mounts for execution, performs same- and cross-Volume Move/Delete through mounted filesystem operations, and unmounts afterward.
-- [ ] SMB fingerprint verification follows the design matrix (type/size/mtime ±2s; no fileID; symlink target when recorded).
-- [ ] Cross-Volume moves between SMB and local/removable Volumes work with copy→verify→delete and cleanup.
-- [ ] Tests cover SMB backend/factory/availability logic with injected/fake mounters; failures roll back temp destination data.
+- [x] Opening Scheduled Actions / Refresh checks SMB source availability using stored credentials without interactive auth prompts and reports Online/Offline reason.
+- [x] SMB backend mounts for execution, performs same- and cross-Volume Move/Delete through mounted filesystem operations, and unmounts afterward.
+- [x] SMB fingerprint verification follows the design matrix (type/size/mtime ±2s; no fileID; symlink target when recorded).
+- [x] Cross-Volume moves between SMB and local/removable Volumes work with copy→verify→delete and cleanup.
+- [x] Tests cover SMB backend/factory/availability logic with injected/fake mounters; failures roll back temp destination data.

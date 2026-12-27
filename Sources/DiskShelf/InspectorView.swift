@@ -71,7 +71,7 @@ struct InspectorView: View {
                 }
             }
             if let volume = model.volume(id: volumeID),
-               (volume.kind == .folder || volume.kind == .removable),
+               model.supportsScheduledActions(volume),
                !entry.relativePath.isEmpty,
                !entry.isTombstone {
                 HStack(spacing: 8) {

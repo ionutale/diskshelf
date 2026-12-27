@@ -4,14 +4,18 @@ import Darwin
 public final class MountedFileBackend: FileOperationBackend, @unchecked Sendable {
     public let rootURL: URL
     private let rootPath: String
+    private let onClose: (@Sendable () -> Void)?
 
-    public init(rootURL: URL) {
+    public init(rootURL: URL, onClose: (@Sendable () -> Void)? = nil) {
         let standardized = rootURL.standardizedFileURL
         self.rootURL = standardized
         self.rootPath = standardized.path
+        self.onClose = onClose
     }
 
-    public func close() {}
+    public func close() {
+        onClose?()
+    }
 
     private func resolve(_ relativePath: String, allowRoot: Bool = false) throws -> String {
         let normalized = try ScheduledActionRules.validateRelativePath(relativePath, allowRoot: allowRoot)
@@ -155,7 +159,11 @@ public struct VolumeBackendFactory: Sendable {
     ) {
         self.credentialStore = credentialStore
         self.mounter = mounter
-        self.checker = VolumeAvailabilityChecker(mountedVolumes: mountedVolumes)
+        self.checker = VolumeAvailabilityChecker(
+            mountedVolumes: mountedVolumes,
+            credentialStore: credentialStore,
+            mounter: mounter
+        )
     }
 
     public func makeBackend(for volume: Volume) throws -> any FileOperationBackend {
@@ -166,8 +174,47 @@ public struct VolumeBackendFactory: Sendable {
                 throw DiskShelfError.unavailable(availability.offlineReason ?? "Volume is offline")
             }
             return MountedFileBackend(rootURL: rootURL)
-        default:
-            throw DiskShelfError.unsupported("Scheduled actions for \(volume.kind.displayName) are not available yet.")
+
+        case .smb:
+            guard let target = SMBTarget.parseEndpoint(volume.endpoint) else {
+                throw DiskShelfError.smb("Invalid SMB endpoint: \(volume.endpoint)")
+            }
+            let password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
+            if let username = volume.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !username.isEmpty,
+               password == nil {
+                throw DiskShelfError.smb("Missing stored credentials for SMB user “\(username)”")
+            }
+            let mountPoint = try LibraryPaths.mountsDirectory()
+                .appendingPathComponent("action-\(volume.uuid)-\(UUID().uuidString.lowercased())", isDirectory: true)
+            try? FileManager.default.removeItem(at: mountPoint)
+            let mountedURL: URL
+            do {
+                mountedURL = try mounter.mount(
+                    host: target.host,
+                    share: target.share,
+                    username: volume.username,
+                    password: password,
+                    mountPoint: mountPoint
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: mountPoint)
+                throw error
+            }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: mountedURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                mounter.unmount(mountedURL)
+                try? FileManager.default.removeItem(at: mountPoint)
+                throw DiskShelfError.smb("Mounted SMB share is not accessible.")
+            }
+            let cleanup: @Sendable () -> Void = {
+                mounter.unmount(mountedURL)
+                try? FileManager.default.removeItem(at: mountPoint)
+            }
+            return MountedFileBackend(rootURL: mountedURL, onClose: cleanup)
+
+        case .ftp, .ftps:
+            throw DiskShelfError.unsupported("Scheduled actions for \(volume.kind.displayName) Volumes are not available yet.")
         }
     }
 }

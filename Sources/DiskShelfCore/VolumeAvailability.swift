@@ -20,9 +20,17 @@ public struct VolumeAvailabilityChecker: Sendable {
     public typealias MountedVolumesProvider = @Sendable () -> [URL]
 
     private let mountedVolumesProvider: MountedVolumesProvider
+    private let credentialStore: any CredentialStore
+    private let mounter: any SMBMounting
 
-    public init(mountedVolumes: @escaping MountedVolumesProvider = { VolumeAvailabilityChecker.systemMountedVolumes() }) {
+    public init(
+        mountedVolumes: @escaping MountedVolumesProvider = { VolumeAvailabilityChecker.systemMountedVolumes() },
+        credentialStore: any CredentialStore = KeychainCredentialStore(),
+        mounter: any SMBMounting = NetFSMBMounter()
+    ) {
         self.mountedVolumesProvider = mountedVolumes
+        self.credentialStore = credentialStore
+        self.mounter = mounter
     }
 
     public static func systemMountedVolumes() -> [URL] {
@@ -60,7 +68,7 @@ public struct VolumeAvailabilityChecker: Sendable {
             }
             return .offline(reason: resolved.reason)
         case .smb:
-            return .offline(reason: "SMB availability checks are not available yet")
+            return checkSMB(volume)
         case .ftp, .ftps:
             return .offline(reason: "FTP availability checks are not available yet")
         }
@@ -79,6 +87,59 @@ public struct VolumeAvailabilityChecker: Sendable {
             }
             return results
         }
+    }
+
+
+    private func checkSMB(_ volume: Volume) -> VolumeAvailability {
+        guard let target = SMBTarget.parseEndpoint(volume.endpoint) else {
+            return .offline(reason: "Invalid SMB endpoint: \(volume.endpoint)")
+        }
+        let password: String?
+        do {
+            password = try credentialStore.password(forKey: DefaultContentHasher.key(for: volume))
+        } catch {
+            return .offline(reason: "Unable to read SMB credentials: \(error.localizedDescription)")
+        }
+        if let username = volume.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !username.isEmpty,
+           password == nil {
+            return .offline(reason: "Missing stored credentials for SMB user “\(username)”")
+        }
+        let mountPoint: URL
+        do {
+            mountPoint = try LibraryPaths.mountsDirectory()
+                .appendingPathComponent("check-\(volume.uuid)-\(UUID().uuidString.lowercased())", isDirectory: true)
+        } catch {
+            return .offline(reason: "Unable to prepare SMB mount point: \(error.localizedDescription)")
+        }
+        try? FileManager.default.removeItem(at: mountPoint)
+        let mountedURL: URL
+        do {
+            mountedURL = try mounter.mount(
+                host: target.host,
+                share: target.share,
+                username: volume.username,
+                password: password,
+                mountPoint: mountPoint
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: mountPoint)
+            return .offline(reason: "SMB mount failed: \(error.localizedDescription)")
+        }
+        defer {
+            mounter.unmount(mountedURL)
+            try? FileManager.default.removeItem(at: mountPoint)
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: mountedURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return .offline(reason: "Mounted SMB share is not accessible.")
+        }
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: mountedURL.path)
+        } catch {
+            return .offline(reason: "Unable to list mounted SMB share: \(error.localizedDescription)")
+        }
+        return .online
     }
 
     private func resolveLocal(_ volume: Volume) -> (url: URL?, reason: String) {

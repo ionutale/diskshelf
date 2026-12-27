@@ -906,6 +906,18 @@ final class AppModel: ObservableObject {
         scheduledActions.filter { $0.status == .pending || $0.status == .conflict }
     }
 
+    func supportsScheduledActions(_ volume: Volume) -> Bool {
+        Self.supportsScheduledActions(volume.kind)
+    }
+
+    private static func supportsScheduledActions(_ kind: VolumeKind) -> Bool {
+        kind == .folder || kind == .removable || kind == .smb
+    }
+
+    private static func supportsLocalRootResolution(_ kind: VolumeKind) -> Bool {
+        kind == .folder || kind == .removable
+    }
+
     func reloadScheduledActions() async {
         do {
             scheduledActions = try await store.scheduledActions()
@@ -925,7 +937,7 @@ final class AppModel: ObservableObject {
         await refreshScheduledActionAvailability()
     }
 
-    /// Checks all local/removable Volumes referenced by pending/conflict actions off the main thread.
+    /// Checks all required local/removable/SMB Volumes referenced by pending/conflict actions off the main thread.
     func refreshScheduledActionAvailability() async {
         let volumesToCheck = relevantScheduledActionVolumes()
         guard !volumesToCheck.isEmpty else {
@@ -936,7 +948,7 @@ final class AppModel: ObservableObject {
         for volume in volumesToCheck {
             volumeAvailability[volume.id] = .checking
         }
-        let checker = VolumeAvailabilityChecker()
+        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
         let results = await checker.checkAll(volumesToCheck)
         var updated = volumeAvailability
         for (id, availability) in results {
@@ -954,7 +966,7 @@ final class AppModel: ObservableObject {
                 ids.insert(id)
             }
         }
-        return volumes.filter { ids.contains($0.id) && ($0.kind == .folder || $0.kind == .removable) }
+        return volumes.filter { ids.contains($0.id) && Self.supportsScheduledActions($0.kind) }
     }
 
     func requiredVolumeIDs(for action: ScheduledAction) -> [Int64] {
@@ -991,10 +1003,11 @@ final class AppModel: ObservableObject {
         missingScheduledActionDestinationIDs.contains(action.id)
     }
 
-    /// Re-checks pending/conflict actions against live local/removable Volumes and availability.
+    /// Re-checks pending/conflict actions against live local/removable/SMB Volumes and availability.
     /// Metadata mismatches become Conflict; matching entries return to Pending; offline Volumes stay Pending.
     func refreshScheduledActionChecks() async {
-        let checker = VolumeAvailabilityChecker()
+        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
+        let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
         var localAvailability: [Int64: VolumeAvailability] = [:]
         var missingSource: Set<Int64> = []
         var missingDestination: Set<Int64> = []
@@ -1002,14 +1015,21 @@ final class AppModel: ObservableObject {
 
         func availability(for volume: Volume) -> VolumeAvailability {
             if let cached = localAvailability[volume.id] { return cached }
-            let checked = checker.check(volume)
+            let checked: VolumeAvailability
+            if volume.kind == .smb,
+               let existing = volumeAvailability[volume.id],
+               existing != .checking {
+                checked = existing
+            } else {
+                checked = checker.check(volume)
+            }
             localAvailability[volume.id] = checked
             return checked
         }
 
         for action in scheduledActions where action.status == .pending || action.status == .conflict {
             guard let sourceVolume = volume(id: action.sourceVolumeID),
-                  sourceVolume.kind == .folder || sourceVolume.kind == .removable else { continue }
+                  Self.supportsScheduledActions(sourceVolume.kind) else { continue }
 
             var destinationVolume: Volume?
             if action.kind == .move {
@@ -1017,7 +1037,7 @@ final class AppModel: ObservableObject {
                 if destinationID == sourceVolume.id {
                     destinationVolume = sourceVolume
                 } else if let candidate = volume(id: destinationID),
-                          candidate.kind == .folder || candidate.kind == .removable {
+                          Self.supportsScheduledActions(candidate.kind) {
                     destinationVolume = candidate
                 } else {
                     // Destination Volume kind support is added by later tickets.
@@ -1025,7 +1045,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
-            let sourceAvailability = availability(for: sourceVolume)
+            var sourceAvailability = availability(for: sourceVolume)
             var destinationAvailability: VolumeAvailability?
             if action.kind == .move {
                 destinationAvailability = destinationVolume.map { availability(for: $0) }
@@ -1048,21 +1068,44 @@ final class AppModel: ObservableObject {
                 continue
             }
 
+            let destinationPath = action.destinationRelativePath.flatMap { try? ScheduledActionRules.validateRelativePath($0) }
             var liveSource: BackendMetadata?
-            if sourceAvailability == .online, let sourceRoot = checker.resolveLocalRoot(for: sourceVolume) {
-                liveSource = try? MountedFileBackend(rootURL: sourceRoot).metadata(at: normalizedSource)
+            var liveDestinationParent: BackendMetadata?
+
+            if sourceAvailability == .online {
+                do {
+                    let sourceBackend = try factory.makeBackend(for: sourceVolume)
+                    defer { sourceBackend.close() }
+                    liveSource = try sourceBackend.metadata(at: normalizedSource)
+                    if action.kind == .move,
+                       let destinationVolume,
+                       destinationVolume.id == sourceVolume.id,
+                       destinationAvailability == .online,
+                       let destinationPath {
+                        let parent = ScheduledActionRules.parentFolder(of: destinationPath)
+                        liveDestinationParent = try sourceBackend.metadata(at: parent)
+                    }
+                } catch {
+                    sourceAvailability = .offline(reason: error.localizedDescription)
+                    localAvailability[sourceVolume.id] = sourceAvailability
+                }
             }
 
-            var liveDestinationParent: BackendMetadata?
             if action.kind == .move,
                sourceAvailability == .online,
                destinationAvailability == .online,
                let destinationVolume,
-               let rawDestinationPath = action.destinationRelativePath,
-               (try? ScheduledActionRules.validateRelativePath(rawDestinationPath)) != nil,
-               let destinationRoot = checker.resolveLocalRoot(for: destinationVolume) {
-                let parent = ScheduledActionRules.parentFolder(of: rawDestinationPath)
-                liveDestinationParent = try? MountedFileBackend(rootURL: destinationRoot).metadata(at: parent)
+               destinationVolume.id != sourceVolume.id,
+               let destinationPath {
+                do {
+                    let destinationBackend = try factory.makeBackend(for: destinationVolume)
+                    defer { destinationBackend.close() }
+                    let parent = ScheduledActionRules.parentFolder(of: destinationPath)
+                    liveDestinationParent = try destinationBackend.metadata(at: parent)
+                } catch {
+                    destinationAvailability = .offline(reason: error.localizedDescription)
+                    localAvailability[destinationVolume.id] = destinationAvailability
+                }
             }
 
             let evaluation = ScheduledActionEvaluator.evaluate(
@@ -1127,7 +1170,7 @@ final class AppModel: ObservableObject {
             alertMessage = "This entry was already deleted and cannot be scheduled again."
             return
         }
-        guard volume.kind == .folder || volume.kind == .removable else {
+        guard supportsScheduledActions(volume) else {
             alertMessage = "Scheduled actions for \(volume.kind.displayName) Volumes are not available yet."
             return
         }
@@ -1144,7 +1187,7 @@ final class AppModel: ObservableObject {
             alertMessage = "This entry was already deleted and cannot be scheduled for a Move."
             return
         }
-        guard volume.kind == .folder || volume.kind == .removable else {
+        guard supportsScheduledActions(volume) else {
             alertMessage = "Scheduled actions for \(volume.kind.displayName) Volumes are not available yet."
             return
         }
@@ -1180,8 +1223,7 @@ final class AppModel: ObservableObject {
             alertMessage = "This entry was already deleted and cannot be scheduled for a Move."
             return false
         }
-        guard (sourceVolume.kind == .folder || sourceVolume.kind == .removable),
-              (destinationVolume.kind == .folder || destinationVolume.kind == .removable) else {
+        guard supportsScheduledActions(sourceVolume), supportsScheduledActions(destinationVolume) else {
             alertMessage = "Scheduled actions for this Volume kind are not available yet."
             return false
         }
@@ -1197,12 +1239,15 @@ final class AppModel: ObservableObject {
                 )
             } else {
                 _ = try ScheduledActionRules.validateRelativePath(entry.relativePath)
-                try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
-                    sourceEndpoint: sourceVolume.endpoint,
-                    sourceRelativePath: entry.relativePath,
-                    destinationEndpoint: destinationVolume.endpoint,
-                    destinationRelativePath: destinationRelativePath
-                )
+                if Self.supportsLocalRootResolution(sourceVolume.kind),
+                   Self.supportsLocalRootResolution(destinationVolume.kind) {
+                    try ScheduledActionRules.validateCrossVolumeMoveEndpoints(
+                        sourceEndpoint: sourceVolume.endpoint,
+                        sourceRelativePath: entry.relativePath,
+                        destinationEndpoint: destinationVolume.endpoint,
+                        destinationRelativePath: destinationRelativePath
+                    )
+                }
             }
             let snapshotDate = findSnapshot(id: entry.snapshotID)?.scannedAt
             let action = ScheduledAction(
@@ -1236,7 +1281,7 @@ final class AppModel: ObservableObject {
             alertMessage = "This entry was already deleted and cannot be scheduled again."
             return false
         }
-        guard volume.kind == .folder || volume.kind == .removable else {
+        guard supportsScheduledActions(volume) else {
             alertMessage = "Scheduled actions for this Volume kind are not available yet."
             return false
         }
@@ -1275,12 +1320,14 @@ final class AppModel: ObservableObject {
         guard !scheduledActionInFlightIDs.contains(action.id) else { return }
         scheduledActionInFlightIDs.insert(action.id)
         defer { scheduledActionInFlightIDs.remove(action.id) }
+        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
         let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
         do {
             let result = try await ScheduledActionExecutor.execute(
                 actionID: action.id,
                 overrideConflict: overrideConflict,
-                store: store
+                store: store,
+                availabilityChecker: checker
             ) { volume in
                 try factory.makeBackend(for: volume)
             }

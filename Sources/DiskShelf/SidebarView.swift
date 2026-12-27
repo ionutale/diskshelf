@@ -138,6 +138,10 @@ struct SidebarView: View {
                                     Button("Delete Volume…", role: .destructive) {
                                         deleteTarget = .volume(volume)
                                     }
+                                    .disabled(model.deletionImpact(for: volume).runningCount > 0)
+                                    .help(model.deletionImpact(for: volume).runningCount > 0
+                                        ? "A scheduled action is running on this Volume"
+                                        : "Delete this Volume from the Library")
                                 } label: {
                                     Image(systemName: "ellipsis.circle")
                                 }
@@ -165,9 +169,24 @@ struct SidebarView: View {
                 )
             case .volume(let volume):
                 let snapshotCount = model.snapshotsByVolume[volume.id]?.count ?? 0
+                let impact = model.deletionImpact(for: volume)
+                if !impact.canDelete {
+                    return Alert(
+                        title: Text("Cannot Delete Volume “\(volume.name)”"),
+                        message: Text("A scheduled action is currently running on this Volume. Wait for it to finish or fail before deleting the Volume."),
+                        dismissButton: .cancel()
+                    )
+                }
+                var message = "This permanently removes the volume, \(snapshotCount) Snapshot(s), and all its tags and notes from the Library. The source itself is not touched."
+                if impact.cascadeCount > 0 {
+                    message += " It also removes \(impact.cascadeCount) pending scheduled action(s) for this Volume."
+                }
+                if impact.finalCount > 0 {
+                    message += " \(impact.finalCount) scheduled action history record(s) will also be removed."
+                }
                 return Alert(
                     title: Text("Delete Volume “\(volume.name)”?"),
-                    message: Text("This permanently removes the volume, \(snapshotCount) Snapshot(s), and all its tags and notes from the Library. The source itself is not touched."),
+                    message: Text(message),
                     primaryButton: .destructive(Text("Delete Volume")) {
                         Task { await model.deleteVolume(volume) }
                     },

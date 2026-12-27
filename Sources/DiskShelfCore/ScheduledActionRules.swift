@@ -14,6 +14,7 @@ public struct ActionVerificationResult: Equatable, Sendable {
 
 public enum ScheduledActionRules {
     public static let missingSourceMessage = "Source no longer exists."
+    public static let interruptedMessage = "Interrupted by app quit"
 
     public static func missingDestinationParentMessage(folder: String) -> String {
         "Destination folder no longer exists: /\(folder)"

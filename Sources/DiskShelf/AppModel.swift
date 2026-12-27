@@ -170,7 +170,38 @@ final class AppModel: ObservableObject {
     func bootstrap() async {
         guard !bootstrapped else { return }
         bootstrapped = true
+        await performLaunchScheduledActionRecovery()
         await reloadLibrary(selecting: selectedSnapshotID)
+    }
+
+    private func performLaunchScheduledActionRecovery() async {
+        do {
+            _ = try await store.reconcileInterruptedScheduledActions(at: Date())
+        } catch {
+            report(error)
+        }
+        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
+        let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
+        _ = await ScheduledActionRecovery.cleanupTemporaryPaths(
+            store: store,
+            availabilityChecker: checker
+        ) { volume in
+            try factory.makeBackend(for: volume)
+        }
+    }
+
+    private func cleanupStaleTemporaryPaths(checker: VolumeAvailabilityChecker, factory: VolumeBackendFactory) async {
+        let hasCandidates = scheduledActions.contains { $0.status == .failed && $0.workingTempPath != nil }
+        guard hasCandidates else { return }
+        let cleaned = await ScheduledActionRecovery.cleanupTemporaryPaths(
+            store: store,
+            availabilityChecker: checker
+        ) { volume in
+            try factory.makeBackend(for: volume)
+        }
+        if !cleaned.isEmpty {
+            await reloadScheduledActionsLight()
+        }
     }
 
     func reloadLibrary(selecting snapshotID: Int64?) async {
@@ -758,12 +789,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func deletionImpact(for volume: Volume) -> VolumeDeletionImpact {
+        let related = scheduledActions.filter {
+            $0.sourceVolumeID == volume.id || $0.destinationVolumeID == volume.id
+        }
+        return VolumeDeletionImpact(actions: related)
+    }
+
     func deleteVolume(_ volume: Volume) async {
+        let impact = deletionImpact(for: volume)
+        guard impact.canDelete else {
+            alertMessage = "Cannot delete “\(volume.name)” while a scheduled action is running on it."
+            return
+        }
         do {
             try await store.deleteVolume(id: volume.id)
             try? credentialStore.deletePassword(forKey: DefaultContentHasher.key(for: volume))
             let remainingSnapshotID = volumes.first { $0.id != volume.id }.flatMap { snapshotsByVolume[$0.id]?.first?.id }
             await reloadLibrary(selecting: remainingSnapshotID)
+        } catch {
+            report(error)
+        }
+    }
+
+    func clearScheduledActionHistory() async {
+        do {
+            _ = try await store.clearFinalScheduledActions()
+            await reloadScheduledActions()
         } catch {
             report(error)
         }
@@ -911,6 +963,15 @@ final class AppModel: ObservableObject {
         scheduledActions.filter { !$0.isFinal }
     }
 
+    var finalScheduledActions: [ScheduledAction] {
+        scheduledActions.filter { $0.isFinal }.sorted { lhs, rhs in
+            let lhsDate = lhs.completedAt ?? lhs.createdAt
+            let rhsDate = rhs.completedAt ?? rhs.createdAt
+            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            return lhs.id > rhs.id
+        }
+    }
+
     var readyPendingScheduledActions: [ScheduledAction] {
         pendingScheduledActions.filter { $0.status == .pending && canApproveScheduledAction($0) }
     }
@@ -963,6 +1024,9 @@ final class AppModel: ObservableObject {
     /// Checks all required local/removable/SMB Volumes referenced by pending/conflict actions off the main thread.
     func refreshScheduledActionAvailability() async {
         guard !isRunningScheduledActionBatch else { return }
+        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
+        let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
+        await cleanupStaleTemporaryPaths(checker: checker, factory: factory)
         let volumesToCheck = relevantScheduledActionVolumes()
         guard !volumesToCheck.isEmpty else {
             await refreshScheduledActionChecks()
@@ -972,7 +1036,6 @@ final class AppModel: ObservableObject {
         for volume in volumesToCheck {
             volumeAvailability[volume.id] = .checking
         }
-        let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
         let results = await checker.checkAll(volumesToCheck)
         var updated = volumeAvailability
         for (id, availability) in results {
@@ -1357,6 +1420,7 @@ final class AppModel: ObservableObject {
         defer { scheduledActionInFlightIDs.remove(action.id) }
         let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
         let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
+        await cleanupStaleTemporaryPaths(checker: checker, factory: factory)
         do {
             let result = try await ScheduledActionExecutor.execute(
                 actionID: action.id,
@@ -1385,9 +1449,10 @@ final class AppModel: ObservableObject {
 
     func approveAllReadyScheduledActions() async {
         guard !isRunningScheduledActionBatch else { return }
-        isRunningScheduledActionBatch = true
         let checker = VolumeAvailabilityChecker(credentialStore: credentialStore, mounter: mounter)
         let factory = VolumeBackendFactory(credentialStore: credentialStore, mounter: mounter)
+        await cleanupStaleTemporaryPaths(checker: checker, factory: factory)
+        isRunningScheduledActionBatch = true
         let store = self.store
         let pollTask = Task { [weak self] in
             while !Task.isCancelled {

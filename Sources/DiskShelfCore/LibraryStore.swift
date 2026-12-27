@@ -181,10 +181,54 @@ public actor LibraryStore {
     }
 
     public func deleteVolume(id: Int64) throws {
+        let runningCount = try scheduledActionCount(volumeID: id, status: .running)
+        guard runningCount == 0 else {
+            throw DiskShelfError.invalidInput("Cannot delete a Volume while one of its scheduled actions is running.")
+        }
         let stmt = try db.prepare("DELETE FROM volumes WHERE id = ?")
         defer { stmt.finalize() }
         stmt.bind(1, id)
         try stmt.step()
+    }
+
+    private func scheduledActionCount(volumeID: Int64, status: ScheduledActionStatus) throws -> Int {
+        let stmt = try db.prepare("""
+        SELECT COUNT(*) FROM scheduled_actions
+        WHERE status = ? AND (source_volume_id = ? OR destination_volume_id = ?)
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, status.rawValue)
+        stmt.bind(2, volumeID)
+        stmt.bind(3, volumeID)
+        guard try stmt.step() else { return 0 }
+        return stmt.int(0)
+    }
+
+    public func volumeDeletionImpact(volumeID: Int64) throws -> VolumeDeletionImpact {
+        let stmt = try db.prepare("""
+        SELECT status, COUNT(*) FROM scheduled_actions
+        WHERE source_volume_id = ? OR destination_volume_id = ?
+        GROUP BY status
+        """)
+        defer { stmt.finalize() }
+        stmt.bind(1, volumeID)
+        stmt.bind(2, volumeID)
+        var impact = VolumeDeletionImpact()
+        while try stmt.step() {
+            let count = stmt.int(1)
+            switch stmt.string(0) {
+            case ScheduledActionStatus.pending.rawValue: impact.pendingCount = count
+            case ScheduledActionStatus.conflict.rawValue: impact.conflictCount = count
+            case ScheduledActionStatus.running.rawValue: impact.runningCount = count
+            case ScheduledActionStatus.completed.rawValue,
+                 ScheduledActionStatus.failed.rawValue,
+                 ScheduledActionStatus.cancelled.rawValue:
+                impact.finalCount += count
+            default:
+                break
+            }
+        }
+        return impact
     }
 
     public func volume(id: Int64) throws -> Volume? {
@@ -973,6 +1017,50 @@ public actor LibraryStore {
         bindScheduledActionFields(action, to: stmt)
         stmt.bind(25, action.id)
         try stmt.step()
+    }
+
+    /// Marks actions left in `running` from a previous process as failed without auto-resuming.
+    @discardableResult
+    public func reconcileInterruptedScheduledActions(at date: Date = Date()) throws -> [ScheduledAction] {
+        let stmt = try db.prepare("SELECT \(Self.scheduledActionColumns) FROM scheduled_actions WHERE status = 'running' ORDER BY created_at ASC, id ASC")
+        defer { stmt.finalize() }
+        var interrupted: [ScheduledAction] = []
+        while try stmt.step() {
+            interrupted.append(try decodeScheduledAction(stmt))
+        }
+        var reconciled: [ScheduledAction] = []
+        for var action in interrupted {
+            action.status = .failed
+            action.errorMessage = ScheduledActionRules.interruptedMessage
+            action.resultMessage = nil
+            action.completedAt = date
+            try updateScheduledAction(action)
+            reconciled.append(action)
+        }
+        return reconciled
+    }
+
+    public func finalScheduledActions() throws -> [ScheduledAction] {
+        let stmt = try db.prepare("""
+        SELECT \(Self.scheduledActionColumns) FROM scheduled_actions
+        WHERE status IN ('completed', 'failed', 'cancelled')
+        ORDER BY completed_at DESC, id DESC
+        """)
+        defer { stmt.finalize() }
+        var result: [ScheduledAction] = []
+        while try stmt.step() {
+            result.append(try decodeScheduledAction(stmt))
+        }
+        return result
+    }
+
+    /// Deletes only final-state history rows; pending, conflict, and running actions are kept.
+    @discardableResult
+    public func clearFinalScheduledActions() throws -> Int {
+        let stmt = try db.prepare("DELETE FROM scheduled_actions WHERE status IN ('completed', 'failed', 'cancelled')")
+        defer { stmt.finalize() }
+        try stmt.step()
+        return db.changes
     }
 
     @discardableResult

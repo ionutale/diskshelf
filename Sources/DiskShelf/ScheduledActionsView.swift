@@ -1,6 +1,24 @@
 import SwiftUI
 import DiskShelfCore
 
+private enum HistoryFilter: String, CaseIterable, Identifiable {
+    case all
+    case completed
+    case failed
+    case cancelled
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .completed: return "Completed"
+        case .failed: return "Failed"
+        case .cancelled: return "Cancelled"
+        }
+    }
+}
+
 private struct ActionConfirmationRequest: Identifiable {
     let id = UUID()
     let action: ScheduledAction
@@ -11,34 +29,74 @@ struct ScheduledActionsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmation: ActionConfirmationRequest?
     @State private var confirmingApproveAll = false
+    @State private var historyFilter: HistoryFilter = .all
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
 
-            if model.activeScheduledActions.isEmpty {
+            if model.activeScheduledActions.isEmpty && model.finalScheduledActions.isEmpty {
                 ContentUnavailableView {
                     Label("No Scheduled Actions", systemImage: "clock.arrow.circlepath")
                 } description: {
-                    Text("Use “Schedule Delete…” from a file's context menu or the Inspector to queue an action for later.")
+                    Text("Use “Schedule Delete…” or “Schedule Move…” from a file's context menu or the Inspector to queue an action for later.")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     List {
                         Section("Pending") {
-                            ForEach(model.activeScheduledActions) { action in
-                                ScheduledActionRow(
-                                    action: action,
-                                    now: context.date,
-                                    onApprove: {
-                                        confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
-                                    },
-                                    onRunAnyway: {
-                                        confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
+                            if model.activeScheduledActions.isEmpty {
+                                Text("No pending scheduled actions.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 4)
+                            } else {
+                                ForEach(model.activeScheduledActions) { action in
+                                    ScheduledActionRow(
+                                        action: action,
+                                        now: context.date,
+                                        onApprove: {
+                                            confirmation = ActionConfirmationRequest(action: action, overrideConflict: false)
+                                        },
+                                        onRunAnyway: {
+                                            confirmation = ActionConfirmationRequest(action: action, overrideConflict: true)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Section {
+                            if filteredHistoryActions.isEmpty {
+                                Text(historyEmptyMessage)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 4)
+                            } else {
+                                ForEach(filteredHistoryActions) { action in
+                                    HistoryActionRow(action: action)
+                                }
+                            }
+                        } header: {
+                            HStack(spacing: 8) {
+                                Text("History")
+                                Spacer()
+                                Picker("History Filter", selection: $historyFilter) {
+                                    ForEach(HistoryFilter.allCases) { filter in
+                                        Text(filter.title).tag(filter)
                                     }
-                                )
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .controlSize(.small)
+                                .frame(width: 130)
+                                Button("Clear History", role: .destructive) {
+                                    Task { await model.clearScheduledActionHistory() }
+                                }
+                                .controlSize(.small)
+                                .disabled(model.finalScheduledActions.isEmpty)
+                                .help("Clear completed, failed, and cancelled actions. Pending and running actions are kept.")
                             }
                         }
                     }
@@ -148,6 +206,23 @@ struct ScheduledActionsView: View {
             }
         }
         return model.volumes.filter { ids.contains($0.id) }
+    }
+
+    private var filteredHistoryActions: [ScheduledAction] {
+        let all = model.finalScheduledActions
+        switch historyFilter {
+        case .all: return all
+        case .completed: return all.filter { $0.status == .completed }
+        case .failed: return all.filter { $0.status == .failed }
+        case .cancelled: return all.filter { $0.status == .cancelled }
+        }
+    }
+
+    private var historyEmptyMessage: String {
+        if model.finalScheduledActions.isEmpty {
+            return "No completed, failed, or cancelled actions yet."
+        }
+        return "No \(historyFilter.title.lowercased()) actions."
     }
 
     private var approveAllMessage: String {
@@ -428,6 +503,109 @@ private struct ScheduledActionRow: View {
     private var destinationVolumeName: String {
         let destinationID = action.destinationVolumeID ?? action.sourceVolumeID
         return model.volume(id: destinationID)?.name ?? "Unavailable Volume"
+    }
+}
+
+private struct HistoryActionRow: View {
+    @EnvironmentObject private var model: AppModel
+    let action: ScheduledAction
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: action.kind == .delete ? "trash" : "arrow.right.doc.on.clipboard")
+                .font(.title3)
+                .foregroundStyle(action.kind == .delete ? Color.red : Color.blue)
+                .frame(width: 26)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(action.kind == .delete ? "Delete" : "Move")
+                        .font(.headline)
+                    if action.kind == .delete {
+                        Text("Permanent")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.red)
+                    }
+                    StatusPill(status: action.status)
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: "externaldrive")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(volumeName)
+                        .font(.callout.weight(.medium))
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(action.sourceRelativePath.isEmpty ? "/" : action.sourceRelativePath)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(action.sourceRelativePath)
+                }
+                if action.kind == .move, let destinationPath = action.destinationRelativePath {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("To")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(destinationVolumeName)
+                            .font(.callout.weight(.medium))
+                        Text("·")
+                            .foregroundStyle(.secondary)
+                        Text("/" + destinationPath)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(destinationPath)
+                    }
+                }
+                if let resolved = action.resolvedDestinationPath, !resolved.isEmpty {
+                    Text("Resolved destination: /\(resolved)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Text(statusLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let result = action.resultMessage, !result.isEmpty {
+                    Text(result)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let error = action.errorMessage, !error.isEmpty {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var volumeName: String {
+        model.volume(id: action.sourceVolumeID)?.name ?? "Unavailable Volume"
+    }
+
+    private var destinationVolumeName: String {
+        let destinationID = action.destinationVolumeID ?? action.sourceVolumeID
+        return model.volume(id: destinationID)?.name ?? "Unavailable Volume"
+    }
+
+    private var statusLine: String {
+        let date = (action.completedAt ?? action.createdAt).formatted(date: .abbreviated, time: .shortened)
+        switch action.status {
+        case .completed: return "Completed \(date)"
+        case .failed: return "Failed \(date)"
+        case .cancelled: return "Cancelled \(date)"
+        case .pending, .conflict, .running: return date
+        }
     }
 }
 

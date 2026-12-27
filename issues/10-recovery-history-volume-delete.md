@@ -4,10 +4,10 @@
 
 **Blocked by:** 09.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] On launch, interrupted `running` actions are reconciled to Failed with clear error and timestamp.
-- [ ] Temporary destination paths recorded during cross-Volume moves are cleaned when the destination Volume is online; cleanup retries are retained if offline.
-- [ ] Scheduled Actions history lists final actions and Clear History removes only completed/failed/cancelled rows.
-- [ ] Deleting a Volume warns about pending/conflict actions (which cascade with the Volume) and refuses while a running action references it.
-- [ ] Tests cover reconciliation, temp cleanup retry, history clearing, and Volume delete guard/warning data.
+- [x] On launch, interrupted `running` actions are reconciled to Failed with clear error and timestamp.
+- [x] Temporary destination paths recorded during cross-Volume moves are cleaned when the destination Volume is online; cleanup retries are retained if offline.
+- [x] Scheduled Actions history lists final actions and Clear History removes only completed/failed/cancelled rows.
+- [x] Deleting a Volume warns about pending/conflict actions (which cascade with the Volume) and refuses while a running action references it.
+- [x] Tests cover reconciliation, temp cleanup retry, history clearing, and Volume delete guard/warning data.

@@ -634,3 +634,38 @@ public struct ScheduledAction: Identifiable, Hashable, Sendable {
         kind == .move && destinationVolumeID != nil && destinationVolumeID != sourceVolumeID
     }
 }
+
+
+public struct VolumeDeletionImpact: Equatable, Sendable {
+    public var pendingCount: Int
+    public var conflictCount: Int
+    public var runningCount: Int
+    public var finalCount: Int
+
+    public init(pendingCount: Int = 0, conflictCount: Int = 0, runningCount: Int = 0, finalCount: Int = 0) {
+        self.pendingCount = pendingCount
+        self.conflictCount = conflictCount
+        self.runningCount = runningCount
+        self.finalCount = finalCount
+    }
+
+    public init(actions: [ScheduledAction]) {
+        var pending = 0
+        var conflict = 0
+        var running = 0
+        var final = 0
+        for action in actions {
+            switch action.status {
+            case .pending: pending += 1
+            case .conflict: conflict += 1
+            case .running: running += 1
+            case .completed, .failed, .cancelled: final += 1
+            }
+        }
+        self.init(pendingCount: pending, conflictCount: conflict, runningCount: running, finalCount: final)
+    }
+
+    public var cascadeCount: Int { pendingCount + conflictCount }
+    public var totalCount: Int { pendingCount + conflictCount + runningCount + finalCount }
+    public var canDelete: Bool { runningCount == 0 }
+}

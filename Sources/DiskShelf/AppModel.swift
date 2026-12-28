@@ -293,7 +293,39 @@ final class AppModel: ObservableObject {
         selectedVolume?.name ?? "Library"
     }
 
+    /// Entries in the current folder, ordered by the table's active column sort.
+    var sortedEntries: [Entry] {
+        entries.sorted(using: sortOrder)
+    }
+
     // MARK: - Snapshot browsing
+
+    /// Selects a disk in the sidebar. Shows its latest Snapshot unless that disk is
+    /// already being viewed (so browsing an older Snapshot isn't reset by a stray click).
+    func selectVolume(_ volume: Volume) async {
+        if selectedVolumeID == volume.id,
+           !showingScheduledActions,
+           let current = selectedSnapshot,
+           current.volumeID == volume.id {
+            return
+        }
+        if let latest = snapshotsByVolume[volume.id]?.first {
+            await selectSnapshot(latest)
+        } else {
+            showingScheduledActions = false
+            selectedVolumeID = volume.id
+            selectedSnapshotID = nil
+            currentPath = ""
+            entries = []
+            selectedEntryID = nil
+            selectedEntry = nil
+            selectedEntryVolumeID = nil
+            selectedEntryTags = []
+            noteDraft = ""
+            volumeAnnotations = [:]
+            searchResults = []
+        }
+    }
 
     func selectSnapshot(_ snapshot: Snapshot) async {
         showingScheduledActions = false

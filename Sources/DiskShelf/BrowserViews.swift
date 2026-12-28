@@ -101,6 +101,7 @@ private struct BrowserHeader: View {
 
 private struct BreadcrumbBar: View {
     @EnvironmentObject private var model: AppModel
+    @State private var snapshotPendingDelete: Snapshot?
 
     var body: some View {
         let components = model.breadcrumbComponents()
@@ -138,15 +139,53 @@ private struct BreadcrumbBar: View {
             Spacer()
 
             if let snapshot = model.selectedSnapshot {
-                Text("Snapshot: \(formatDateLong(snapshot.scannedAt))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                let snapshots = model.snapshotsByVolume[snapshot.volumeID] ?? []
+                Menu {
+                    ForEach(snapshots) { candidate in
+                        Button {
+                            Task { await model.selectSnapshot(candidate) }
+                        } label: {
+                            Label(
+                                snapshotMenuTitle(candidate, isLatest: candidate.id == snapshots.first?.id),
+                                systemImage: candidate.id == snapshot.id ? "checkmark" : "clock"
+                            )
+                        }
+                    }
+                    Divider()
+                    Button("Compare Snapshots…") {
+                        model.sheet = .compareSnapshots
+                    }
+                    .disabled(snapshots.count < 2)
+                    Button("Delete This Snapshot…", role: .destructive) {
+                        snapshotPendingDelete = snapshot
+                    }
+                } label: {
+                    Label("Snapshot: \(formatDateLong(snapshot.scannedAt))", systemImage: "clock.arrow.circlepath")
+                        .font(.caption)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Choose Snapshot")
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(minHeight: 38)
+        .alert(item: $snapshotPendingDelete) { snapshot in
+            Alert(
+                title: Text("Delete Snapshot?"),
+                message: Text("This removes \(snapshot.entryCount) entries from \(formatDateLong(snapshot.scannedAt)) for “\(model.selectedVolumeName)”. Tags and notes are kept."),
+                primaryButton: .destructive(Text("Delete")) {
+                    Task { await model.deleteSnapshot(snapshot) }
+                },
+                secondaryButton: .cancel()
+            )
+        }
+    }
+
+    private func snapshotMenuTitle(_ snapshot: Snapshot, isLatest: Bool) -> String {
+        let base = "\(formatDateLong(snapshot.scannedAt)) · \(snapshot.entryCount) entries"
+        return isLatest ? "\(base) · Latest" : base
     }
 }
 
@@ -221,7 +260,7 @@ private struct EntryTableView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            Table(model.entries, selection: selectionBinding, sortOrder: $model.sortOrder) {
+            Table(model.sortedEntries, selection: selectionBinding, sortOrder: $model.sortOrder) {
                 TableColumn("Name", value: \.name) { entry in
                     HStack(spacing: 6) {
                         Image(systemName: entrySymbolName(entry))

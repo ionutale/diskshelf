@@ -124,6 +124,54 @@ final class AppModelHardeningTests: IsolatedTestCase {
         return false
     }
 
+    func testTableSortOrderSortsVisibleEntriesBySelectedColumn() throws {
+        let dir = try makeTempDir(prefix: "DiskShelfSort")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LibraryStore(path: dir.appendingPathComponent("library.sqlite").path)
+        let model = AppModel(store: store, credentialStore: InMemoryCredentialStore(), mounter: BlockingSMBMounter(root: dir))
+        model.entries = [
+            Entry(relativePath: "small.txt", parentPath: "", name: "small.txt", depth: 1, entryType: .file, kind: "File", logicalSize: 10, modifiedAt: Date(timeIntervalSince1970: 300)),
+            Entry(relativePath: "large.txt", parentPath: "", name: "large.txt", depth: 1, entryType: .file, kind: "File", logicalSize: 300, modifiedAt: Date(timeIntervalSince1970: 100)),
+            Entry(relativePath: "medium.txt", parentPath: "", name: "medium.txt", depth: 1, entryType: .file, kind: "File", logicalSize: 100, modifiedAt: Date(timeIntervalSince1970: 200))
+        ]
+
+        model.sortOrder = [KeyPathComparator(\.logicalSize, order: .forward)]
+        XCTAssertEqual(model.sortedEntries.map(\.name), ["small.txt", "medium.txt", "large.txt"])
+        model.sortOrder = [KeyPathComparator(\.logicalSize, order: .reverse)]
+        XCTAssertEqual(model.sortedEntries.map(\.name), ["large.txt", "medium.txt", "small.txt"])
+
+        model.sortOrder = [KeyPathComparator(\.modifiedSortValue, order: .forward)]
+        XCTAssertEqual(model.sortedEntries.map(\.name), ["large.txt", "medium.txt", "small.txt"])
+        model.sortOrder = [KeyPathComparator(\.name, order: .reverse)]
+        XCTAssertEqual(model.sortedEntries.map(\.name), ["small.txt", "medium.txt", "large.txt"])
+    }
+
+    func testSelectingVolumeChoosesLatestSnapshotAndPreservesCurrentSnapshotOnReclick() async throws {
+        let dir = try makeTempDir(prefix: "DiskShelfSidebar")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LibraryStore(path: dir.appendingPathComponent("library.sqlite").path)
+        let volume = try await store.insertVolume(Volume(kind: .folder, name: "Disk", identityKey: "local:sidebar", endpoint: dir.path))
+        _ = try await store.createSnapshot(volumeID: volume.id, entries: [], scannedAt: Date(timeIntervalSince1970: 1000))
+        let latest = try await store.createSnapshot(volumeID: volume.id, entries: [], scannedAt: Date(timeIntervalSince1970: 2000))
+        let snapshots = try await store.snapshots(volumeID: volume.id)
+        XCTAssertEqual(snapshots.map(\.id).first, latest.id)
+
+        let model = AppModel(store: store, credentialStore: InMemoryCredentialStore(), mounter: BlockingSMBMounter(root: dir))
+        model.volumes = [volume]
+        model.snapshotsByVolume = [volume.id: snapshots]
+
+        await model.selectVolume(volume)
+        XCTAssertEqual(model.selectedVolumeID, volume.id)
+        XCTAssertEqual(model.selectedSnapshotID, latest.id)
+
+        let older = try XCTUnwrap(snapshots.last)
+        await model.selectSnapshot(older)
+        XCTAssertEqual(model.selectedSnapshotID, older.id)
+        // Clicking the already-selected disk keeps the older Snapshot the user chose.
+        await model.selectVolume(volume)
+        XCTAssertEqual(model.selectedSnapshotID, older.id)
+    }
+
     func testConcurrentSingleApprovalsExecuteOnlyOnceAndExcludeInFlightAction() async throws {
         let root = try makeTempDir()
         let dbDir = try makeTempDir(prefix: "DiskShelfAppModelDB")

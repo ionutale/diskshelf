@@ -191,13 +191,14 @@ Compares two Snapshots of the same Volume:
 ## UI
 
 - Native SwiftUI three-pane window:
-  - Sidebar: Library header + Volumes with nested Snapshots; add source menu
-    (Scan Folder, Scan Mounted Volume, Add SMB Share, Add FTP/FTPS Server);
-    context menus (Scan/Rescan, Delete Snapshot/Volume, Rename).
-  - Main: toolbar with breadcrumb, List/Treemap mode picker, search field and
-    filters, Scan, Export, Compare Snapshots, Duplicate Finder. List view is a
-    sortable table of current folder children with columns Name, Kind, Size,
-    Modified, Tags; double-click enters folders; breadcrumb navigates up.
+  - Sidebar: Library header + clickable Volumes only (no nested Snapshot rows);
+    add source menu (Scan Folder, Scan Mounted Volume, Add SMB Share, Add
+    FTP/FTPS Server); volume context menu (Rescan, Edit, Delete Volume).
+  - Main: toolbar with breadcrumb and Snapshot picker menu (select Snapshot,
+    Compare Snapshots, Delete Snapshot), List/Treemap mode picker, search field
+    and filters, Scan, Export, Duplicate Finder. List view is a sortable table
+    of current folder children with columns Name, Kind, Size, Modified, Tags;
+    double-click enters folders; breadcrumb navigates up.
   - Inspector: selected Entry metadata plus tag editor (color) and notes
     editor; works for Tombstones.
 - Scan progress sheet/status bar with cancel; queued scan indication.
